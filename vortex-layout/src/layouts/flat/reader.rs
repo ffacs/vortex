@@ -22,14 +22,18 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use crate::layouts::SharedArrayFuture;
 use crate::layouts::flat::FlatLayout;
+use crate::layouts::flat::range_read::execute_range_read;
+use crate::layouts::flat::range_read::try_plan_range_read;
 use crate::reader::LayoutReader;
 use crate::reader::RowSplits;
 use crate::reader::SplitRange;
 use crate::segments::SegmentSource;
+use crate::session::RangeReadEnabled;
 
 /// The threshold of mask density below which we will evaluate the expression only over the
 /// selected rows, and above which we evaluate the expression over all rows and then select
@@ -66,18 +70,42 @@ impl FlatReader {
         }
     }
 
-    /// Register the segment request and return a future that would resolve into the deserialised array.
-    fn array_future(&self) -> SharedArrayFuture {
-        let row_count = usize::try_from(self.inner.layout.row_count())
+    /// Resolve just the requested rows, falling back to slicing a full decode.
+    fn array_future(&self, row_range: Range<usize>) -> VortexResult<SharedArrayFuture> {
+        let layout = &self.inner.layout;
+        let session = &self.inner.session;
+        let row_count = usize::try_from(layout.row_count())
             .vortex_expect("row count must fit in usize");
 
-        // We create the segment_fut here to ensure we give the segment reader visibility into
-        // how to prioritize this segment, even if the `array` future has already been initialized.
-        // This is gross... see the function's TODO for a maybe better solution?
-        let segment_fut = self.segment_source.request(self.inner.layout.segment_id());
+        if let Some(tree) = layout.array_tree()
+            && row_range.len() < row_count
+            && session
+                .get_opt::<RangeReadEnabled>()
+                .is_none_or(|enabled| enabled.0)
+            && let Some(plan) = try_plan_range_read(
+                tree,
+                row_range.clone(),
+                row_count,
+                layout.dtype(),
+                layout.array_ctx(),
+                session,
+            )?
+        {
+            return Ok(execute_range_read(
+                plan,
+                tree.clone(),
+                layout.segment_id(),
+                Arc::clone(&self.segment_source),
+                layout.dtype().clone(),
+                layout.array_ctx().clone(),
+                session.clone(),
+            ));
+        }
 
+        // Register full reads eagerly so the source can prioritize and coalesce them.
+        let segment_fut = self.segment_source.request(layout.segment_id());
         let inner = Arc::clone(&self.inner);
-        async move {
+        Ok(async move {
             let segment = segment_fut.await?;
             let layout = &inner.layout;
             let parts = if let Some(array_tree) = layout.array_tree() {
@@ -87,17 +115,16 @@ impl FlatReader {
                 // Parse the flatbuffer from the segment itself.
                 SerializedArray::try_from(segment)?
             };
-            parts
-                .decode(
-                    layout.dtype(),
-                    row_count,
-                    layout.array_ctx(),
-                    &inner.session,
-                )
-                .map_err(Arc::new)
+            let array =
+                parts.decode(layout.dtype(), row_count, layout.array_ctx(), &inner.session)?;
+            if row_range == (0..row_count) {
+                Ok(array)
+            } else {
+                array.slice(row_range).map_err(Arc::new)
+            }
         }
         .boxed()
-        .shared()
+        .shared())
     }
 }
 
@@ -145,7 +172,7 @@ impl LayoutReader for FlatReader {
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within FlatLayout size");
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
+        let array = self.array_future(row_range)?;
         let expr = expr.clone();
         let inner = Arc::clone(&self.inner);
 
@@ -153,13 +180,8 @@ impl LayoutReader for FlatReader {
             // TODO(ngates): if the mask density is low enough, or if the mask is dense within a range
             //  (as often happens with zone map pruning), then we could slice/filter the array prior
             //  to evaluating the expression.
-            let mut array = array.clone().await?;
+            let array = array.await?;
             let mask = mask.await?;
-
-            // Slice the array based on the row mask.
-            if row_range.start > 0 || row_range.end < array.len() {
-                array = array.slice(row_range.clone())?;
-            }
 
             let mask_density = mask.density();
             let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
@@ -204,7 +226,7 @@ impl LayoutReader for FlatReader {
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within FlatLayout size");
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
+        let array = self.array_future(row_range)?;
         let expr = expr.clone();
 
         Ok(async move {
@@ -216,12 +238,7 @@ impl LayoutReader for FlatReader {
                 return Canonical::try_empty(expr.dtype()).map(IntoArray::into_array);
             }
 
-            let mut array = array.clone().await?;
-
-            // Slice the array based on the row mask.
-            if row_range.start > 0 || row_range.end < array.len() {
-                array = array.slice(row_range.clone())?;
-            }
+            let mut array = array.await?;
 
             // First apply the filter to the array.
             // NOTE(ngates): we *must* filter first before applying the expression, as the

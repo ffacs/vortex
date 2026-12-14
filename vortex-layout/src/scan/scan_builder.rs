@@ -22,6 +22,7 @@ use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::stats::StatsSessionExt;
 use vortex_functions::between::Between;
@@ -72,6 +73,8 @@ pub struct ScanBuilder<A> {
     /// The selection mask to apply to the selected row range.
     // TODO(joe): replace this is usage of row_id selection, see
     selection: Selection,
+    /// Whether neighboring row indices may share a scan range.
+    split_row_indices: bool,
     /// How to split the file for concurrent processing.
     split_by: SplitBy,
     /// Precomputed full-file natural split boundaries; when set, [`prepare`](Self::prepare)
@@ -104,6 +107,7 @@ impl ScanBuilder<ArrayRef> {
             ordered: true,
             row_range: None,
             selection: Default::default(),
+            split_row_indices: true,
             split_by: SplitBy::default(),
             natural_splits: None,
             // We default to four tasks per worker thread, which allows for some I/O lookahead
@@ -188,6 +192,16 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Select rows by strictly sorted absolute indices relative to the scan input.
     pub fn with_row_indices(mut self, row_indices: StrictSortedBuffer<u64>) -> Self {
         self.selection = Selection::IncludeByIndex(row_indices);
+        self
+    }
+
+    /// Configure range merging for [`Selection::IncludeByIndex`] selections.
+    ///
+    /// The default (`true`) uses the usual split heuristic. Set this to `false` for point
+    /// lookups to request one single-row range per index. Other selections and scans with
+    /// an explicit [row range](Self::with_row_range) keep their usual splitting behavior.
+    pub fn with_split_row_indices(mut self, split_row_indices: bool) -> Self {
+        self.split_row_indices = split_row_indices;
         self
     }
 
@@ -347,6 +361,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             ordered: self.ordered,
             row_range: self.row_range,
             selection: self.selection,
+            split_row_indices: self.split_row_indices,
             split_by: self.split_by,
             natural_splits: self.natural_splits,
             concurrency: self.concurrency,
@@ -393,25 +408,40 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.filter
         };
 
+        // Validate whole-file index selections consistently across split modes before planning.
+        // The indices are strictly sorted, so checking the last also rules out exclusive-end overflow.
+        if self.row_range.is_none()
+            && let Selection::IncludeByIndex(indices) = &self.selection
+            && let Some(&last) = indices.last()
+        {
+            let len = layout_reader.row_count();
+            vortex_ensure!(last < len, "OutOfBounds: row index {last} >= length {len}");
+        }
+
         // Compute the row splits of the scan.
-        let splits =
-            if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref()) {
-                Splits::Ranges(ranges)
-            } else if let Some(boundaries) = self.natural_splits {
-                // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(boundaries)
-            } else {
-                let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
-                let split_range = self
-                    .row_range
-                    .clone()
-                    .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
-            };
+        let splits = if !self.split_row_indices
+            && self.row_range.is_none()
+            && let Selection::IncludeByIndex(indices) = &self.selection
+        {
+            Splits::Ranges(indices.iter().map(|&idx| idx..idx + 1).collect())
+        } else if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref())
+        {
+            Splits::Ranges(ranges)
+        } else if let Some(boundaries) = self.natural_splits {
+            // Caller-supplied full-file boundaries; execution clamps them to the row range.
+            Splits::Natural(boundaries)
+        } else {
+            let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
+            let split_range = self
+                .row_range
+                .clone()
+                .unwrap_or_else(|| 0..layout_reader.row_count());
+            Splits::Natural(
+                self.split_by
+                    .splits(layout_reader.as_ref(), &split_range, &field_mask)?
+                    .into(),
+            )
+        };
 
         Ok(RepeatedScan::new(
             self.session.clone(),
@@ -910,6 +940,89 @@ mod test {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(values.as_ref(), [0, 1, 2, 3]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn row_index_splitting_preserves_selection_and_explicit_ranges() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let indices = StrictSortedBuffer::try_new(Buffer::from_iter([0u64, 2, 3]))?;
+
+        for (merge, range, expected) in [
+            (false, None, vec![vec![0], vec![2], vec![3]]),
+            (true, None, vec![vec![0, 2, 3]]),
+            (false, Some(1..4), vec![vec![2, 3]]),
+        ] {
+            let mut scan = ScanBuilder::new(session.clone(), Arc::new(TestLayoutReader::new(4)))
+                .with_row_indices(indices.clone())
+                .with_split_row_indices(merge)
+                .map(Ok);
+            if let Some(range) = range {
+                scan = scan.with_row_range(range);
+            }
+            let mut ctx = SESSION.create_execution_ctx();
+            let mut chunks = Vec::new();
+            for chunk in scan.into_iter(&runtime)? {
+                let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+                chunks.push(prim.into_buffer::<i32>().to_vec());
+            }
+            assert_eq!(chunks, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn point_ranges_reject_out_of_bounds_indices() -> VortexResult<()> {
+        for merge in [false, true] {
+            for index in [4, u64::MAX] {
+                let indices = StrictSortedBuffer::try_new(Buffer::from_iter([0, index]))?;
+                let reader = Arc::new(TestLayoutReader::new(4));
+                let error = ScanBuilder::new(SCAN_SESSION.clone(), reader)
+                    .with_row_indices(indices)
+                    .with_split_row_indices(merge)
+                    .prepare()
+                    .err()
+                    .expect("out-of-bounds index should fail planning");
+                assert!(error.to_string().contains("OutOfBounds"));
+            }
+        }
+
+        // With an explicit row range, a trailing u64::MAX index outside the range must not overflow.
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let indices = StrictSortedBuffer::try_new(Buffer::from_iter([0u64, u64::MAX]))?;
+        let scan = ScanBuilder::new(session, Arc::new(TestLayoutReader::new(4)))
+            .with_row_range(0..4)
+            .with_row_indices(indices)
+            .with_split_row_indices(true)
+            .map(Ok);
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut values = Vec::new();
+        for chunk in scan.into_iter(&runtime)? {
+            let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+            values.extend(prim.into_buffer::<i32>().as_slice().iter().copied());
+        }
+        assert_eq!(values, vec![0]);
+
+        // Roaring selections with out-of-range indices (including u64::MAX) must clamp to row_count
+        // rather than creating giant trailing splits past EOF.
+        let mut roaring = roaring::RoaringTreemap::new();
+        roaring.insert(0);
+        roaring.insert(3999);
+        roaring.insert(u64::MAX);
+        let scan = ScanBuilder::new(
+            session_with_handle(runtime.handle()),
+            Arc::new(TestLayoutReader::new(4)),
+        )
+        .with_selection(Selection::IncludeRoaring(roaring))
+        .map(Ok);
+        let mut roaring_values = Vec::new();
+        for chunk in scan.into_iter(&runtime)? {
+            let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+            roaring_values.extend(prim.into_buffer::<i32>().as_slice().iter().copied());
+        }
+        assert_eq!(roaring_values, vec![0]);
         Ok(())
     }
 

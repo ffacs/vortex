@@ -36,6 +36,8 @@ use crate::sequence::SequencePointer;
 pub struct FlatLayoutStrategy {
     /// Whether to include padding for memory-mapped reads.
     pub include_padding: bool,
+    /// Store the serialized array tree in the layout metadata for range reads.
+    pub inline_array_node: bool,
     /// Maximum length of variable length statistics
     pub max_variable_length_statistics_size: usize,
 }
@@ -44,6 +46,7 @@ impl Default for FlatLayoutStrategy {
     fn default() -> Self {
         Self {
             include_padding: true,
+            inline_array_node: false,
             max_variable_length_statistics_size: 64,
         }
     }
@@ -53,6 +56,13 @@ impl FlatLayoutStrategy {
     /// Set whether to include padding for memory-mapped reads.
     pub fn with_include_padding(mut self, include_padding: bool) -> Self {
         self.include_padding = include_padding;
+        self
+    }
+
+    /// Include the array tree in the layout metadata as well as in the segment.
+    /// The `FLAT_LAYOUT_INLINE_ARRAY_NODE` environment variable can also enable this.
+    pub fn with_inline_array_node(mut self, inline_array_node: bool) -> Self {
+        self.inline_array_node = inline_array_node;
         self
     }
 
@@ -152,8 +162,8 @@ impl LayoutStrategy for FlatLayoutStrategy {
         )?;
         // there is at least the flatbuffer and the length
         assert!(buffers.len() >= 2);
-        let array_node =
-            flat_layout_inline_array_node().then(|| buffers[buffers.len() - 2].clone());
+        let array_node = (self.inline_array_node || flat_layout_inline_array_node())
+            .then(|| buffers[buffers.len() - 2].clone());
         let segment_id = segment_sink.write(sequence_id, buffers).await?;
 
         if stream.next().await.transpose()?.is_some() {
@@ -205,12 +215,15 @@ mod tests {
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_expr::gt;
+    use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::AllOr;
 
     use crate::LayoutStrategy;
+    use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -219,6 +232,37 @@ mod tests {
     use crate::sequence::SequentialStreamExt;
     use crate::test::SESSION;
     use crate::test::new_session;
+
+    #[test]
+    fn inline_tree_filters_and_projects_the_same_row_range() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let (ptr, eof) = SequenceId::root().split();
+            let segments = Arc::new(TestSegments::default());
+            let array = PrimitiveArray::from_iter(1..=5i32);
+            let layout = FlatLayoutStrategy::default()
+                .with_inline_array_node(true)
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    array.into_array().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            assert!(layout.as_::<Flat>().array_tree().is_some());
+
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let range = 2..4;
+            let predicate = gt(root(), lit(3i32)).bind(reader.dtype())?;
+            let mask = reader.filter_evaluation(&range, &predicate, MaskFuture::new_true(2))?;
+            let projection = root().bind(reader.dtype())?;
+            let result = reader.projection_evaluation(&range, &projection, mask)?.await?;
+            let mut ctx = session.create_execution_ctx();
+            assert_arrays_eq!(result, PrimitiveArray::from_iter([4i32]), &mut ctx);
+            Ok(())
+        })
+    }
 
     // Currently, flat layouts do not force compute stats during write, they only retain
     // pre-computed stats.

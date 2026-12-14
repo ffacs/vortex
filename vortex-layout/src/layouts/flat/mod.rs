@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod plugin;
+mod range_read;
 mod reader;
 pub mod writer;
 

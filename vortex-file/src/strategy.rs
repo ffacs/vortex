@@ -127,6 +127,7 @@ pub struct WriteStrategyBuilder {
     column_buffer_bytes: u64,
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
+    inline_array_node: bool,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
@@ -148,11 +149,19 @@ impl WriteStrategyBuilder {
             column_buffer_bytes: 2 * ONE_MEG,
             field_writers: HashMap::new(),
             flat_strategy: None,
+            inline_array_node: false,
             probe_compressor: None,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
         }
+    }
+
+    /// Inline serialized array trees in the default flat layout to enable range reads.
+    /// Custom flat strategies control their own metadata.
+    pub fn with_inline_array_node(mut self, inline_array_node: bool) -> Self {
+        self.inline_array_node = inline_array_node;
+        self
     }
 
     /// Override the row block size used for row repartitioning and zoned statistics.
@@ -246,7 +255,9 @@ impl WriteStrategyBuilder {
         let flat: Arc<dyn LayoutStrategy> = if let Some(flat) = self.flat_strategy {
             flat
         } else {
-            Arc::new(FlatLayoutStrategy::default())
+            Arc::new(
+                FlatLayoutStrategy::default().with_inline_array_node(self.inline_array_node),
+            )
         };
 
         // 7. for each chunk create a flat layout

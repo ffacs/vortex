@@ -201,13 +201,19 @@ impl<A: 'static + Send> RepeatedScan<A> {
     }
 
     fn split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
+        let row_count = self.layout_reader.row_count();
         let selection_range: Option<Range<u64>> = match &self.selection {
-            Selection::IncludeByIndex(buf) if !buf.is_empty() => {
-                Some(buf[0]..buf[buf.len() - 1] + 1)
-            }
-            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => {
-                Some(roaring.min().vortex_expect("empty")..roaring.max().vortex_expect("empty") + 1)
-            }
+            Selection::IncludeByIndex(buf) if !buf.is_empty() => Some(
+                buf[0].min(row_count)..buf[buf.len() - 1].saturating_add(1).min(row_count),
+            ),
+            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => Some(
+                roaring.min().vortex_expect("empty").min(row_count)
+                    ..roaring
+                        .max()
+                        .vortex_expect("empty")
+                        .saturating_add(1)
+                        .min(row_count),
+            ),
             _ => None,
         };
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
