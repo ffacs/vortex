@@ -27,7 +27,9 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarTruncation;
 use vortex_array::scalar::lower_bound;
 use vortex_array::scalar::upper_bound;
+use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferString;
@@ -47,13 +49,19 @@ const LEGACY_ZONE_STATS: &[Stat] = &[Stat::Max, Stat::Min, Stat::NullCount, Stat
 const MAX_VARIABLE_LENGTH_STAT_BYTES: usize = 64;
 
 /// Accumulates the legacy stats of each zone.
-pub(crate) struct LegacyStatsAccumulator {
+pub struct LegacyStatsAccumulator {
     builders: Vec<Box<dyn LegacyStatsArrayBuilder>>,
     length: usize,
 }
 
 impl LegacyStatsAccumulator {
-    pub(crate) fn new(dtype: &DType) -> Self {
+    pub(super) fn for_zone(dtype: &DType) -> Self {
+        Self::new(dtype, LEGACY_ZONE_STATS, MAX_VARIABLE_LENGTH_STAT_BYTES)
+    }
+
+    /// Build a per-column zone table using the selected statistics and string/binary bound size.
+    /// Statistics that do not apply to `dtype` are omitted.
+    pub fn new(dtype: &DType, stats: &[Stat], max_variable_length_statistics_size: usize) -> Self {
         if matches!(dtype, DType::Variant(_)) {
             return Self {
                 builders: Vec::new(),
@@ -61,11 +69,16 @@ impl LegacyStatsAccumulator {
             };
         }
 
-        let builders = LEGACY_ZONE_STATS
+        let builders = stats
             .iter()
             .filter_map(|&stat| {
-                stat.dtype(dtype)
-                    .map(|stat_dtype| legacy_stats_builder(stat, &stat_dtype.as_nullable()))
+                stat.dtype(dtype).map(|stat_dtype| {
+                    legacy_stats_builder(
+                        stat,
+                        &stat_dtype.as_nullable(),
+                        max_variable_length_statistics_size,
+                    )
+                })
             })
             .collect::<Vec<_>>();
 
@@ -76,12 +89,12 @@ impl LegacyStatsAccumulator {
     }
 
     /// The stats that this accumulator records, in the order of [`Self::push_values`].
-    pub(crate) fn stats(&self) -> Arc<[Stat]> {
+    pub fn stats(&self) -> Arc<[Stat]> {
         self.builders.iter().map(|builder| builder.stat()).collect()
     }
 
     /// Adds the stats of one zone. `values` has one entry for each stat in [`Self::stats`].
-    pub(crate) fn push_values(&mut self, values: Vec<Option<Scalar>>) -> VortexResult<()> {
+    pub fn push_values(&mut self, values: Vec<Option<Scalar>>) -> VortexResult<()> {
         vortex_ensure_eq!(
             values.len(),
             self.builders.len(),
@@ -99,9 +112,28 @@ impl LegacyStatsAccumulator {
         Ok(())
     }
 
+    /// Append a row using only cached, exact statistics. Missing or inexact values are null.
+    pub fn push_chunk_without_compute(&mut self, array: &ArrayRef) -> VortexResult<()> {
+        let values = self
+            .builders
+            .iter()
+            .map(|builder| match array.statistics().get(builder.stat()) {
+                Precision::Exact(value) => Some(value),
+                _ => None,
+            })
+            .collect();
+        self.push_values(values)
+    }
+
+    /// Compute and append one row of statistics for `array`.
+    pub fn push_chunk(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let values = legacy_stat_values(array, &self.stats(), ctx)?;
+        self.push_values(values)
+    }
+
     /// Returns the zone table and its stats in [`Stat`] order. Stats that are null in all zones
     /// are not included. Returns `None` if no stat is left.
-    pub(crate) fn as_array(
+    pub fn as_array(
         &mut self,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(StructArray, Arc<[Stat]>)>> {
@@ -148,7 +180,11 @@ pub(crate) fn legacy_stat_values(
         .collect()
 }
 
-fn legacy_stats_builder(stat: Stat, dtype: &DType) -> Box<dyn LegacyStatsArrayBuilder> {
+fn legacy_stats_builder(
+    stat: Stat,
+    dtype: &DType,
+    max_bytes: usize,
+) -> Box<dyn LegacyStatsArrayBuilder> {
     let allocator = BufferAllocatorRef::static_ref();
     let values = builder_with_capacity_in(dtype, 1024, allocator);
     let is_truncated = BoolBuilder::with_capacity_in(Nullability::NonNullable, 1024, allocator);
@@ -158,21 +194,25 @@ fn legacy_stats_builder(stat: Stat, dtype: &DType) -> Box<dyn LegacyStatsArrayBu
             Stat::Max,
             values,
             is_truncated,
+            max_bytes,
         )),
         (Stat::Max, DType::Binary(_)) => Box::new(TruncatedStatsBuilder::<ByteBuffer>::new(
             Stat::Max,
             values,
             is_truncated,
+            max_bytes,
         )),
         (Stat::Min, DType::Utf8(_)) => Box::new(TruncatedStatsBuilder::<BufferString>::new(
             Stat::Min,
             values,
             is_truncated,
+            max_bytes,
         )),
         (Stat::Min, DType::Binary(_)) => Box::new(TruncatedStatsBuilder::<ByteBuffer>::new(
             Stat::Min,
             values,
             is_truncated,
+            max_bytes,
         )),
         _ => Box::new(PlainStatsBuilder { stat, values }),
     }
@@ -237,7 +277,7 @@ impl LegacyStatsArrayBuilder for PlainStatsBuilder {
     }
 }
 
-/// Writes a string or binary `max` or `min` value cut to [`MAX_VARIABLE_LENGTH_STAT_BYTES`].
+/// Writes a string or binary `max` or `min` value cut to the configured byte limit.
 ///
 /// A cut `max` is an upper bound and a cut `min` is a lower bound of the zone values. If no bound
 /// is possible, the value is null.
@@ -245,15 +285,22 @@ struct TruncatedStatsBuilder<T: ScalarTruncation> {
     stat: Stat,
     values: Box<dyn ArrayBuilder>,
     is_truncated: BoolBuilder,
+    max_bytes: usize,
     _marker: PhantomData<T>,
 }
 
 impl<T: ScalarTruncation> TruncatedStatsBuilder<T> {
-    fn new(stat: Stat, values: Box<dyn ArrayBuilder>, is_truncated: BoolBuilder) -> Self {
+    fn new(
+        stat: Stat,
+        values: Box<dyn ArrayBuilder>,
+        is_truncated: BoolBuilder,
+        max_bytes: usize,
+    ) -> Self {
         Self {
             stat,
             values,
             is_truncated,
+            max_bytes,
             _marker: PhantomData,
         }
     }
@@ -269,9 +316,9 @@ impl<T: ScalarTruncation> LegacyStatsArrayBuilder for TruncatedStatsBuilder<T> {
         let value = T::from_scalar(value)?;
 
         let bound = if self.stat == Stat::Max {
-            upper_bound(value, MAX_VARIABLE_LENGTH_STAT_BYTES, nullability)
+            upper_bound(value, self.max_bytes, nullability)
         } else {
-            lower_bound(value, MAX_VARIABLE_LENGTH_STAT_BYTES, nullability)
+            lower_bound(value, self.max_bytes, nullability)
         };
 
         match bound {
@@ -304,5 +351,49 @@ impl<T: ScalarTruncation> LegacyStatsArrayBuilder for TruncatedStatsBuilder<T> {
                 ArrayBuilder::finish(&mut self.is_truncated),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::stats::Stat;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+
+    use crate::layouts::zoned::MIN_IS_TRUNCATED;
+    use crate::layouts::zoned::StatsAccumulator;
+    use crate::layouts::zoned::legacy_stats_table_dtype;
+    use crate::layouts::zoned::legacy_stats_to_aggregates;
+    use crate::test::new_session;
+
+    #[test]
+    fn custom_zones_keep_selected_stats_and_truncation_flags() -> VortexResult<()> {
+        let mut ctx = new_session().create_execution_ctx();
+        let first = VarBinViewArray::from_iter_str(["abcdef", "xyz"]).into_array();
+        let second = VarBinViewArray::from_iter_str(["hi"]).into_array();
+        let mut zones = StatsAccumulator::new(first.dtype(), &[Stat::Min], 3);
+        zones.push_chunk(&first, &mut ctx)?;
+        zones.push_chunk(&second, &mut ctx)?;
+
+        let (table, stats) = zones
+            .as_array(&mut ctx)?
+            .ok_or_else(|| vortex_err!("expected a non-empty zone table"))?;
+        assert_eq!(stats.as_ref(), &[Stat::Min]);
+        assert_eq!(
+            table.dtype(),
+            &legacy_stats_table_dtype(first.dtype(), &stats)
+        );
+        let (aggregates, _projection) =
+            legacy_stats_to_aggregates(first.dtype(), table.dtype(), &stats);
+        assert_eq!(aggregates.len(), 1);
+        let flags = table.unmasked_field_by_name(MIN_IS_TRUNCATED)?;
+        assert_arrays_eq!(flags, BoolArray::from_iter([true, false]), &mut ctx);
+        Ok(())
     }
 }

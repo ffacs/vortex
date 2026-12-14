@@ -27,7 +27,7 @@ pub const MIN_IS_TRUNCATED: &str = "min_is_truncated";
 ///
 /// The table holds one column for each stat, in [`Stat`] order. A `max` or `min` column has a
 /// `max_is_truncated` or `min_is_truncated` column after it.
-pub(crate) fn legacy_stats_table_dtype(column_dtype: &DType, present_stats: &[Stat]) -> DType {
+pub fn legacy_stats_table_dtype(column_dtype: &DType, present_stats: &[Stat]) -> DType {
     assert!(present_stats.is_sorted(), "Stats must be sorted");
     DType::Struct(
         StructFields::from_iter(
@@ -70,7 +70,7 @@ pub(crate) fn legacy_stats_table_dtype(column_dtype: &DType, present_stats: &[St
 /// or stored with a dtype other than its aggregate's state, is left out: pruning only loses it.
 /// Truncation flags are dropped, as the legacy reader ignores them: a truncated max or min still
 /// bounds its zone.
-pub(crate) fn legacy_stats_to_aggregates(
+pub fn legacy_stats_to_aggregates(
     column_dtype: &DType,
     table_dtype: &DType,
     stats: &[Stat],

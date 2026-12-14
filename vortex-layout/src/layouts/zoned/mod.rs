@@ -32,12 +32,16 @@ use std::sync::Arc;
 
 pub(crate) use builder::AggregateStatsAccumulator;
 pub use legacy_stats::LegacyStats;
+/// Per-column `vortex.stats` table builder for custom row-group layouts.
+pub use legacy_stats::LegacyStatsAccumulator as StatsAccumulator;
 pub use legacy_stats::LegacyStatsData;
 pub use legacy_stats::LegacyStatsLayout;
 pub use legacy_stats::LegacyStatsLayoutEncoding;
 pub use legacy_stats::LegacyStatsMetadata;
 pub use legacy_stats::MAX_IS_TRUNCATED;
 pub use legacy_stats::MIN_IS_TRUNCATED;
+pub use legacy_stats::legacy_stats_table_dtype;
+pub use legacy_stats::legacy_stats_to_aggregates;
 pub use plugin::ZonedMetadata;
 pub(crate) use schema::default_bounded_stat_max_bytes;
 pub use spec::ZoneMapSpec;

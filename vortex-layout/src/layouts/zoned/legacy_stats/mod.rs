@@ -17,11 +17,12 @@ mod writer;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+pub use builder::LegacyStatsAccumulator;
 pub use plugin::LegacyStatsMetadata;
 pub use schema::MAX_IS_TRUNCATED;
 pub use schema::MIN_IS_TRUNCATED;
-use schema::legacy_stats_table_dtype;
-pub(crate) use schema::legacy_stats_to_aggregates;
+pub use schema::legacy_stats_table_dtype;
+pub use schema::legacy_stats_to_aggregates;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;

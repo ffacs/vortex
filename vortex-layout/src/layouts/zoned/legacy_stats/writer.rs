@@ -71,7 +71,8 @@ impl LayoutStrategy for LegacyStatsStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        let stats_accumulator = Arc::new(Mutex::new(LegacyStatsAccumulator::new(stream.dtype())));
+        let stats_accumulator =
+            Arc::new(Mutex::new(LegacyStatsAccumulator::for_zone(stream.dtype())));
         let stats = stats_accumulator.lock().stats();
 
         let block_size = self.block_size;
