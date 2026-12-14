@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -95,17 +96,28 @@ impl CountingSegmentSource {
     pub fn polled_segments(&self) -> Vec<SegmentId> {
         self.polled.lock().clone()
     }
-}
 
-impl SegmentSource for CountingSegmentSource {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
+    fn track(&self, id: SegmentId, range: Option<Range<usize>>) -> SegmentFuture {
         self.requested.lock().push(id);
-        let read = self.inner.request(id);
+        let read = match range {
+            Some(range) => self.inner.request_range(id, range),
+            None => self.inner.request(id),
+        };
         let polled = Arc::clone(&self.polled);
         async move {
             polled.lock().push(id);
             read.await
         }
         .boxed()
+    }
+}
+
+impl SegmentSource for CountingSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.track(id, None)
+    }
+
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        self.track(id, Some(range))
     }
 }

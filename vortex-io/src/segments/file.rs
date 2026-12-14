@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -28,6 +29,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_metrics::Counter;
@@ -42,6 +44,7 @@ use super::SegmentFuture;
 use super::SegmentId;
 use super::SegmentLocation;
 use super::SegmentSource;
+use super::check_range;
 use super::read::IoRequest;
 use super::read::IoRequestStream;
 use super::read::ReadRequest;
@@ -281,6 +284,34 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
     }
 }
 
+/// Resolve a segment-relative byte range and check the end before the driver does offset arithmetic.
+fn read_location(
+    segments: &[SegmentLocation],
+    id: SegmentId,
+    range: Option<Range<usize>>,
+) -> VortexResult<SegmentLocation> {
+    let mut location = *segments
+        .get(*id as usize)
+        .ok_or_else(|| vortex_err!("Missing segment: {id}"))?;
+    vortex_ensure!(
+        location
+            .offset
+            .checked_add(u64::from(location.length))
+            .is_some(),
+        "Segment {id} end overflows file offset"
+    );
+    if let Some(range) = range {
+        check_range(id, &range, location.length as usize)?;
+        location.offset += range.start as u64;
+        location.length = u32::try_from(range.len())?;
+        location.alignment = Alignment::none();
+    }
+    Ok(location)
+}
+
+type ReadKey = (SegmentId, SegmentLocation);
+
+/// Random-access segment source that shares and coalesces file reads.
 pub struct FileSegmentSource {
     segments: Arc<[SegmentLocation]>,
     /// A queue for sending read request events to the I/O stream.
@@ -291,9 +322,8 @@ pub struct FileSegmentSource {
     driver_panic: DriverPanic,
     /// The next read request ID.
     next_id: Arc<AtomicUsize>,
-    /// Reads requested and not yet dropped by every waiter, so that each request for a segment
-    /// already being read waits on that read.
-    in_flight: DashMap<SegmentId, WeakSharedRead>,
+    /// Share only requests for the same segment, byte range and alignment.
+    in_flight: Arc<DashMap<ReadKey, WeakSharedRead>>,
 }
 
 impl FileSegmentSource {
@@ -365,27 +395,42 @@ impl FileSegmentSource {
             driver,
             driver_panic,
             next_id: Arc::new(AtomicUsize::new(0)),
-            in_flight: DashMap::with_hasher_and_shard_amount(Default::default(), 64),
+            in_flight: Arc::new(DashMap::with_hasher_and_shard_amount(Default::default(), 64)),
         }
     }
 }
 
 impl SegmentSource for FileSegmentSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        // We eagerly register the read request here assuming the behaviour of [`FileSegmentSource`], where
-        // coalescing becomes effective prior to the future being polled.
-        let Some(&location) = self.segments.get(*id as usize) else {
-            return future::ready(Err(vortex_err!("Missing segment: {}", id))).boxed();
+        self.request_inner(id, None)
+    }
+
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        self.request_inner(id, Some(range))
+    }
+}
+
+impl FileSegmentSource {
+    fn request_inner(&self, id: SegmentId, range: Option<Range<usize>>) -> SegmentFuture {
+        // Register eagerly so the driver can coalesce reads before the caller polls them.
+        let location = match read_location(&self.segments, id, range) {
+            Ok(location) => location,
+            Err(err) => return future::ready(Err(err)).boxed(),
         };
+        if location.length == 0 {
+            let buffer = ByteBuffer::empty_aligned(location.alignment);
+            return future::ready(Ok(BufferHandle::new_host(buffer))).boxed();
+        }
+        let key = (id, location);
         let read = loop {
-            match self.in_flight.entry(id) {
+            match self.in_flight.entry(key) {
                 Entry::Occupied(e) => match e.get().upgrade() {
                     Some(read) => break read,
                     // Every waiter has gone, so the read was cancelled. Start another.
                     None => drop(e.remove()),
                 },
                 Entry::Vacant(e) => {
-                    let read = self.start_read(location);
+                    let read = self.start_read(key);
                     e.insert(read.downgrade());
                     break read;
                 }
@@ -393,17 +438,29 @@ impl SegmentSource for FileSegmentSource {
         };
         read.map_err(VortexError::from).boxed()
     }
-}
 
-impl FileSegmentSource {
-    fn start_read(&self, location: SegmentLocation) -> SharedRead {
+    fn start_read(&self, key: ReadKey) -> SharedRead {
+        let (segment, location) = key;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (read, completer) = SharedRead::new(Some(Box::new(ReadHooks {
+        let hooks: Box<dyn FillHooks> = Box::new(ReadHooks {
             id,
             events: self.events.clone(),
             driver: self.driver.clone(),
             driver_panic: Arc::clone(&self.driver_panic),
-        })));
+        });
+        let (read, completer) = if location == self.segments[*segment as usize] {
+            SharedRead::new(Some(hooks))
+        } else {
+            // Unlike full reads, distinct ranges are not bounded by the number of segments.
+            // Remove expired entries when the last waiter goes, leaving any replacement intact.
+            let reads = Arc::downgrade(&self.in_flight);
+            let cleanup = move || {
+                if let Some(reads) = reads.upgrade() {
+                    reads.remove_if(&key, |_, read| read.is_expired());
+                }
+            };
+            SharedRead::with_cleanup(Some(hooks), Some(Box::new(cleanup)))
+        };
         let event = ReadEvent::Request(ReadRequest {
             id,
             offset: location.offset,
@@ -524,39 +581,31 @@ impl BufferSegmentSource {
     pub fn new(buffer: ByteBuffer, segments: Arc<[SegmentLocation]>) -> Self {
         Self { buffer, segments }
     }
+
+    fn read(&self, id: SegmentId, range: Option<Range<usize>>) -> VortexResult<BufferHandle> {
+        let spec = read_location(&self.segments, id, range)?;
+        let start = usize::try_from(spec.offset)?;
+        let end = usize::try_from(spec.offset + u64::from(spec.length))?;
+        vortex_ensure!(
+            end <= self.buffer.len(),
+            "Segment {id} range {start}..{end} out of bounds for buffer of length {}",
+            self.buffer.len()
+        );
+        let bytes = self
+            .buffer
+            .slice_unaligned(start..end)
+            .aligned(spec.alignment);
+        Ok(BufferHandle::new_host(bytes))
+    }
 }
 
 impl SegmentSource for BufferSegmentSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        let spec = match self.segments.get(*id as usize) {
-            Some(spec) => spec,
-            None => {
-                return future::ready(Err(vortex_err!("Missing segment: {}", id))).boxed();
-            }
-        };
+        future::ready(self.read(id, None)).boxed()
+    }
 
-        let Ok(start) = usize::try_from(spec.offset) else {
-            return future::ready(Err(vortex_err!(
-                "Segment {} offset {} does not fit in memory",
-                *id,
-                spec.offset
-            )))
-            .boxed();
-        };
-        let end = start + spec.length as usize;
-        if end > self.buffer.len() {
-            return future::ready(Err(vortex_err!(
-                "Segment {} range {}..{} out of bounds for buffer of length {}",
-                *id,
-                start,
-                end,
-                self.buffer.len()
-            )))
-            .boxed();
-        }
-
-        let slice = self.buffer.slice(start..end).aligned(spec.alignment);
-        future::ready(Ok(BufferHandle::new_host(slice))).boxed()
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        future::ready(self.read(id, Some(range))).boxed()
     }
 }
 
@@ -574,6 +623,120 @@ mod tests {
     use super::SegmentSource;
     use super::*;
     use crate::runtime::tokio::TokioRuntime;
+
+    struct FullReadOnly(ByteBuffer);
+
+    impl SegmentSource for FullReadOnly {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            future::ready(Ok(BufferHandle::new_host(self.0.clone()))).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn default_range_request_is_unaligned_zero_copy() -> VortexResult<()> {
+        let buffer = ByteBuffer::copy_from_aligned(b"abcdefgh", Alignment::new(8));
+        let expected_ptr = buffer.as_ptr().wrapping_add(4);
+        let source = FullReadOnly(buffer);
+        let id = SegmentId::from(0);
+
+        let bytes = source.request_range(id, 4..8).await?.unwrap_host();
+        assert_eq!(bytes.as_ref(), b"efgh");
+        assert_eq!(bytes.alignment(), Alignment::none());
+        assert_eq!(bytes.as_ptr(), expected_ptr);
+        assert!(source.request_range(id, 4..9).await.is_err());
+        Ok(())
+    }
+
+    fn aligned_segment() -> Arc<[SegmentLocation]> {
+        Arc::from([SegmentLocation {
+            offset: 4,
+            length: 4,
+            alignment: Alignment::new(4),
+        }])
+    }
+
+    #[tokio::test]
+    async fn buffer_reads_preserve_zero_copy_with_stronger_backing_alignment() -> VortexResult<()> {
+        let buffer = ByteBuffer::copy_from_aligned(b"abcdefgh", Alignment::new(8));
+        let expected_ptr = buffer.as_ptr().wrapping_add(4);
+        let source = BufferSegmentSource::new(buffer, aligned_segment());
+        let id = SegmentId::from(0);
+
+        let bytes = source.request_range(id, 0..4).await?.unwrap_host();
+        assert_eq!(bytes.as_ref(), b"efgh");
+        assert_eq!(bytes.alignment(), Alignment::none());
+        assert_eq!(bytes.as_ptr(), expected_ptr);
+        let full = source.request(id).await?.unwrap_host();
+        assert_eq!(full.as_ref(), b"efgh");
+        assert_eq!(full.alignment(), Alignment::new(4));
+        assert_eq!(full.as_ptr(), expected_ptr);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_reads_share_only_identical_ranges_and_alignments() -> VortexResult<()> {
+        let metrics = RequestMetrics::new(&DefaultMetricsRegistry::default(), vec![]);
+        let source: Arc<dyn SegmentSource> = Arc::new(FileSegmentSource::open(
+            aligned_segment(),
+            ByteBuffer::copy_from(b"abcdefgh"),
+            TokioRuntime::current(),
+            metrics.clone(),
+        ));
+        let id = SegmentId::from(0);
+        let (left, duplicate, right, bytes, full) = tokio::try_join!(
+            source.request_range(id, 0..2),
+            source.request_range(id, 0..2),
+            source.request_range(id, 2..4),
+            source.request_range(id, 0..4),
+            source.request(id),
+        )?;
+        assert_eq!(left.unwrap_host().as_ref(), b"ef");
+        assert_eq!(duplicate.unwrap_host().as_ref(), b"ef");
+        assert_eq!(right.unwrap_host().as_ref(), b"gh");
+        assert_eq!(bytes.alignment(), Alignment::none());
+        assert_eq!(bytes.unwrap_host().as_ref(), b"efgh");
+        assert_eq!(full.alignment(), Alignment::new(4));
+        assert_eq!(full.unwrap_host().as_ref(), b"efgh");
+        assert_eq!(metrics.read_ranges_num_ranges.total(), 4.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_ranges_check_bounds_and_release_cancelled_reads() -> VortexResult<()> {
+        let source = FileSegmentSource::open(
+            aligned_segment(),
+            ByteBuffer::copy_from(b"abcdefgh"),
+            TokioRuntime::current(),
+            RequestMetrics::new(&DefaultMetricsRegistry::default(), vec![]),
+        );
+        let id = SegmentId::from(0);
+        assert!(source.request_range(id, 4..4).await?.is_empty());
+        assert!(source.request_range(id, 0..5).await.is_err());
+        let reversed = Range { start: 3, end: 1 };
+        assert!(source.request_range(id, reversed).await.is_err());
+        assert!(source.request_range(SegmentId::from(1), 0..0).await.is_err());
+        assert_eq!(source.next_id.load(Ordering::Relaxed), 0);
+
+        let first = source.request_range(id, 1..3);
+        let second = source.request_range(id, 1..3);
+        drop(first);
+        assert_eq!(source.in_flight.len(), 1);
+        drop(second);
+        assert!(source.in_flight.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn segment_end_cannot_overflow_file_offset() {
+        let location = SegmentLocation {
+            offset: u64::MAX - 1,
+            length: 2,
+            alignment: Alignment::none(),
+        };
+        let id = SegmentId::from(0);
+        assert!(read_location(&[location], id, Some(1..2)).is_err());
+        assert!(read_location(&[location], id, None).is_err());
+    }
 
     fn io_request(id: RequestId, offset: u64, length: usize) -> IoRequest {
         let (_receiver, callback) = SharedRead::new(None);

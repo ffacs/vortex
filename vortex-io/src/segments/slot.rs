@@ -32,6 +32,8 @@ struct Slot {
     wakers: Mutex<Wakers>,
     /// Increments each time `wakers` is emptied.
     generation: AtomicU64,
+    /// Cleanup that outlives completion while any waiter still holds this slot.
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 /// The wakers of the waiters parked on a read. A dropped waiter leaves its index free for the
@@ -62,6 +64,9 @@ impl Drop for Slot {
             && let Some(hooks) = self.hooks.get_mut()
         {
             hooks.dropped();
+        }
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
         }
     }
 }
@@ -149,6 +154,14 @@ struct Parked {
 impl SharedRead {
     /// A read that the returned [`Completer`] fills, with `hooks` told of its waiters.
     pub(crate) fn new(hooks: Option<Box<dyn FillHooks>>) -> (Self, Completer) {
+        Self::with_cleanup(hooks, None)
+    }
+
+    /// Run `on_drop` when the last handle drops, including after cancellation or failure.
+    pub(crate) fn with_cleanup(
+        hooks: Option<Box<dyn FillHooks>>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    ) -> (Self, Completer) {
         let slot = Arc::new(Slot {
             result: OnceLock::new(),
             hooks: Mutex::new(hooks),
@@ -156,6 +169,7 @@ impl SharedRead {
             abandoned: AtomicBool::new(false),
             wakers: Mutex::new(Wakers::default()),
             generation: AtomicU64::new(0),
+            on_drop,
         });
         let completer = Completer {
             slot: Arc::downgrade(&slot),
@@ -274,6 +288,11 @@ impl Drop for SharedRead {
 pub(crate) struct WeakSharedRead(Weak<Slot>);
 
 impl WeakSharedRead {
+    /// No waiter can join an expired read.
+    pub(crate) fn is_expired(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
     /// A new waiter on the read, unless every waiter has been dropped.
     pub(crate) fn upgrade(&self) -> Option<SharedRead> {
         self.0.upgrade().map(SharedRead::waiter)

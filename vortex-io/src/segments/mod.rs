@@ -10,14 +10,17 @@ mod slot;
 use std::fmt;
 use std::fmt::Display;
 use std::ops::Deref;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub use file::*;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 /// Identifier for a single physical segment referenced by a layout.
 ///
@@ -65,16 +68,47 @@ pub type SegmentFuture = BoxFuture<'static, VortexResult<BufferHandle>>;
 pub trait SegmentSource: 'static + Send + Sync {
     /// Request a segment, returning a future that will eventually resolve to the segment data.
     fn request(&self, id: SegmentId) -> SegmentFuture;
+
+    /// Request a byte range relative to the start of a segment.
+    ///
+    /// The returned bytes have no alignment guarantee beyond byte alignment. The default
+    /// implementation slices a full read; random-access sources can read just the requested bytes.
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        let read = self.request(id);
+        async move { slice_segment(id, read.await?, range) }.boxed()
+    }
 }
 
 impl SegmentSource for Arc<dyn SegmentSource> {
     fn request(&self, id: SegmentId) -> SegmentFuture {
         self.as_ref().request(id)
     }
+
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        self.as_ref().request_range(id, range)
+    }
+}
+
+/// Return a byte-aligned slice of a complete segment, checking its bounds before slicing.
+pub fn slice_segment(
+    id: SegmentId,
+    buffer: BufferHandle,
+    range: Range<usize>,
+) -> VortexResult<BufferHandle> {
+    check_range(id, &range, buffer.len())?;
+    Ok(buffer.ensure_aligned(Alignment::none())?.slice(range))
+}
+
+fn check_range(id: SegmentId, range: &Range<usize>, len: usize) -> VortexResult<()> {
+    vortex_ensure!(
+        range.start <= range.end && range.end <= len,
+        "Segment {id} range {range:?} out of bounds for segment of length {len}"
+    );
+    Ok(())
 }
 
 /// Where a segment's bytes live in its source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SegmentLocation {
     /// Byte offset of the segment from the start of the source.
     pub offset: u64,

@@ -6,6 +6,7 @@
 //! Each scan owns its retained segments, so a later scan of the file reads them again.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -16,6 +17,7 @@ use futures::TryFutureExt;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_array::buffer::BufferHandle;
+use vortex_io::segments::slice_segment;
 
 use crate::source::SegmentFuture;
 use crate::source::SegmentId;
@@ -172,20 +174,61 @@ impl SegmentSource for RetainingSegmentSource {
             .inspect_ok(move |buffer| retained.insert(id, buffer))
             .boxed()
     }
+
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        if let Some(buffer) = self.retained.get(id) {
+            return futures::future::ready(slice_segment(id, buffer, range)).boxed();
+        }
+        // Retained entries are whole segments shared across chunks, never partial reads.
+        self.inner.request_range(id, range)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     use vortex_array::buffer::BufferHandle;
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexResult;
+    use vortex_io::segments::BufferSegmentSource;
+    use vortex_io::segments::SegmentLocation;
 
     use super::RetainedSegments;
+    use super::RetainingSegmentSource;
     use crate::source::SegmentId;
+    use crate::source::SegmentSource;
 
     fn buffer(len: usize) -> BufferHandle {
         BufferHandle::new_host(ByteBuffer::from(vec![0u8; len]))
+    }
+
+    #[tokio::test]
+    async fn partial_reads_use_but_do_not_populate_retained_segments() -> VortexResult<()> {
+        let source = RetainingSegmentSource {
+            inner: Arc::new(BufferSegmentSource::new(
+                ByteBuffer::copy_from(b"source"),
+                Arc::from([SegmentLocation {
+                    offset: 0,
+                    length: 6,
+                    alignment: Alignment::none(),
+                }]),
+            )),
+            retained: Arc::new(RetainedSegments::default()),
+        };
+        let id = SegmentId::from(0);
+        let miss = source.request_range(id, 1..4).await?;
+        assert_eq!(miss.unwrap_host().as_ref(), b"our");
+        assert!(source.retained.get(id).is_none());
+
+        let cached = ByteBuffer::copy_from_aligned(b"cached", Alignment::new(4));
+        source.retained.insert(id, &BufferHandle::new_host(cached));
+        let hit = source.request_range(id, 1..4).await?;
+        assert_eq!(hit.unwrap_host().as_ref(), b"ach");
+        assert!(source.request_range(id, 1..7).await.is_err());
+        Ok(())
     }
 
     #[test]

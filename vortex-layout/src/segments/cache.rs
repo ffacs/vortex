@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -15,6 +16,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_io::segments::slice_segment;
 use vortex_metrics::Counter;
 use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
@@ -264,18 +266,24 @@ impl SegmentCacheSourceAdapter {
     pub fn new(cache: Arc<dyn SegmentCache>, source: Arc<dyn SegmentSource>) -> Self {
         Self { cache, source }
     }
-}
 
-impl SegmentSource for SegmentCacheSourceAdapter {
-    fn request(&self, id: SegmentId) -> SegmentFuture {
+    fn request_inner(&self, id: SegmentId, range: Option<Range<usize>>) -> SegmentFuture {
         let cache = Arc::clone(&self.cache);
         let source = Arc::clone(&self.source);
         let mut request = async move {
             if let Ok(Some(segment)) = cache.get(id).await {
                 tracing::debug!("Resolved segment {} from cache", id);
-                return Ok(BufferHandle::new_host(segment));
+                let buffer = BufferHandle::new_host(segment);
+                return match range {
+                    Some(range) => slice_segment(id, buffer, range),
+                    None => Ok(buffer),
+                };
             }
-            let delegate = source.request(id);
+            let full_segment = range.is_none();
+            let delegate = match range {
+                Some(range) => source.request_range(id, range),
+                None => source.request(id),
+            };
             // The eager poll may register a miss for coalescing, but only the caller may
             // demand the read. Pending lookups reaching this point later must wake that caller.
             let mut defer = true;
@@ -289,8 +297,9 @@ impl SegmentSource for SegmentCacheSourceAdapter {
             })
             .await;
             let result = delegate.await?;
-            // Cache only CPU buffers; device buffers are not cached.
-            if let Some(buffer) = result.as_host_opt()
+            // A cache key names a whole segment. Never store a partial read under it.
+            if full_segment
+                && let Some(buffer) = result.as_host_opt()
                 && let Err(e) = cache.put(id, buffer.clone()).await
             {
                 tracing::warn!("Failed to store segment {} in cache: {}", id, e);
@@ -308,6 +317,16 @@ impl SegmentSource for SegmentCacheSourceAdapter {
     }
 }
 
+impl SegmentSource for SegmentCacheSourceAdapter {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        self.request_inner(id, None)
+    }
+
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        self.request_inner(id, Some(range))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -316,6 +335,7 @@ mod tests {
     use futures::channel::oneshot;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
 
     use super::*;
@@ -381,6 +401,42 @@ mod tests {
             }
             .boxed()
         }
+    }
+
+    #[tokio::test]
+    async fn cached_range_is_unaligned_and_zero_copy() -> VortexResult<()> {
+        let cache = MokaSegmentCache::new(1024, SegmentEviction::Lru).for_file("file");
+        let id = SegmentId::from(0);
+        let segment = ByteBuffer::copy_from_aligned(b"abcdefgh", Alignment::new(8));
+        let expected_ptr = segment.as_ptr().wrapping_add(4);
+        cache.put(id, segment).await?;
+        let source = Arc::new(CountingSource::default());
+        let cached =
+            SegmentCacheSourceAdapter::new(Arc::new(cache), Arc::<CountingSource>::clone(&source));
+
+        let bytes = cached.request_range(id, 4..8).await?.unwrap_host();
+        assert_eq!(bytes.as_ref(), b"efgh");
+        assert_eq!(bytes.as_ptr(), expected_ptr);
+        assert_eq!(bytes.alignment(), Alignment::none());
+        assert!(cached.request_range(id, 4..9).await.is_err());
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_miss_registers_eagerly_without_caching_partial_bytes() -> VortexResult<()> {
+        let cache = MokaSegmentCache::new(1024, SegmentEviction::Lru).for_file("file");
+        let id = SegmentId::from(0);
+        let source = Arc::new(CountingSource::default());
+        let cached =
+            SegmentCacheSourceAdapter::new(Arc::new(cache), Arc::<CountingSource>::clone(&source));
+        let read = cached.request_range(id, 1..4);
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
+        assert_eq!(source.1.load(Ordering::SeqCst), 0);
+        assert_eq!(read.await?.unwrap_host().as_ref(), b"our");
+        assert_eq!(cached.request(id).await?.unwrap_host().as_ref(), b"source");
+        assert_eq!(source.0.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 
     #[tokio::test]

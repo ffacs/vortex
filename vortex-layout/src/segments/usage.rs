@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -25,22 +26,26 @@ impl UsageSegmentSource {
     pub fn new(inner: Arc<dyn SegmentSource>, usage: Arc<ScanUsage>) -> Self {
         Self { inner, usage }
     }
+
+    fn record(&self, read: SegmentFuture) -> SegmentFuture {
+        let usage = Arc::clone(&self.usage);
+        read.map(move |segment| {
+            if let Ok(buffer) = &segment {
+                usage.record_segment(buffer.len());
+            }
+            segment
+        })
+        .boxed()
+    }
 }
 
 impl SegmentSource for UsageSegmentSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        let usage = Arc::clone(&self.usage);
+        self.record(self.inner.request(id))
+    }
 
-        self.inner
-            .request(id)
-            .map(move |segment| {
-                if let Ok(buffer) = &segment {
-                    usage.record_segment(buffer.len());
-                }
-
-                segment
-            })
-            .boxed()
+    fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
+        self.record(self.inner.request_range(id, range))
     }
 }
 
@@ -85,13 +90,15 @@ mod tests {
         first_source.request(large).await?;
         first_source.request(small).await?;
         second_source.request(large).await?;
+        second_source.request_range(large, 1..4).await?;
+        assert!(second_source.request_range(large, 1..11).await.is_err());
         assert!(second_source.request(SegmentId::from(99)).await.is_err());
 
         let first = first.snapshot();
         assert_eq!((first.segments_requested, first.bytes_requested), (3, 16));
 
         let second = second.snapshot();
-        assert_eq!((second.segments_requested, second.bytes_requested), (1, 10));
+        assert_eq!((second.segments_requested, second.bytes_requested), (2, 13));
         Ok(())
     }
 }
