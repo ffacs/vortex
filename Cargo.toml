@@ -102,7 +102,7 @@ license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/vortex-data/vortex"
 rust-version = "1.95"
-version = "0.1.0"
+version = "0.97.0"
 
 [workspace.dependencies]
 allocator-api2 = "0.2.21"
@@ -305,53 +305,53 @@ zstd = { version = "0.14.3", default-features = false, features = [
 ] }
 
 # BEGIN crates published by this project
-vortex = { version = "0.1.0", path = "./vortex" }
-vortex-aggregates = { version = "0.1.0", path = "./vortex-aggregates", default-features = false }
-vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
-vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
-vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
-vortex-arrow = { version = "0.1.0", path = "./vortex-arrow", default-features = false }
-vortex-btrblocks = { version = "0.1.0", path = "./vortex-btrblocks", default-features = false }
-vortex-buffer = { version = "0.1.0", path = "./vortex-buffer", default-features = false }
-vortex-bytebool = { version = "0.1.0", path = "./encodings/bytebool", default-features = false }
-vortex-cloud = { version = "0.1.0", path = "./vortex-cloud", default-features = false }
-vortex-compressor = { version = "0.1.0", path = "./vortex-compressor", default-features = false }
-vortex-compute = { version = "0.1.0", path = "./vortex-compute", default-features = false }
-vortex-datafusion = { version = "0.1.0", path = "./vortex-datafusion", default-features = false }
-vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts", default-features = false }
-vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
-vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
-vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
-vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
-vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
-vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
-vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
-vortex-file = { version = "0.1.0", path = "./vortex-file", default-features = false }
-vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features = false }
-vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
+vortex = { version = "0.97.0", path = "./vortex" }
+vortex-aggregates = { version = "0.97.0", path = "./vortex-aggregates", default-features = false }
+vortex-alp = { version = "0.97.0", path = "./encodings/alp", default-features = false }
+vortex-array = { version = "0.97.0", path = "./vortex-array", default-features = false }
+vortex-array-macros = { version = "0.97.0", path = "./vortex-array-macros" }
+vortex-arrow = { version = "0.97.0", path = "./vortex-arrow", default-features = false }
+vortex-btrblocks = { version = "0.97.0", path = "./vortex-btrblocks", default-features = false }
+vortex-buffer = { version = "0.97.0", path = "./vortex-buffer", default-features = false }
+vortex-bytebool = { version = "0.97.0", path = "./encodings/bytebool", default-features = false }
+vortex-cloud = { version = "0.97.0", path = "./vortex-cloud", default-features = false }
+vortex-compressor = { version = "0.97.0", path = "./vortex-compressor", default-features = false }
+vortex-compute = { version = "0.97.0", path = "./vortex-compute", default-features = false }
+vortex-datafusion = { version = "0.97.0", path = "./vortex-datafusion", default-features = false }
+vortex-datetime-parts = { version = "0.97.0", path = "./encodings/datetime-parts", default-features = false }
+vortex-decimal-byte-parts = { version = "0.97.0", path = "encodings/decimal-byte-parts", default-features = false }
+vortex-edition = { version = "0.97.0", path = "./vortex-edition", default-features = false }
+vortex-elias-fano = { version = "0.97.0", path = "./encodings/elias-fano", default-features = false }
+vortex-enum = { version = "0.97.0", path = "./vortex-extensions/vortex-enum", default-features = false }
+vortex-error = { version = "0.97.0", path = "./vortex-error", default-features = false }
+vortex-expr = { version = "0.97.0", path = "./vortex-expr", default-features = false }
+vortex-fastlanes = { version = "0.97.0", path = "./encodings/fastlanes", default-features = false }
+vortex-file = { version = "0.97.0", path = "./vortex-file", default-features = false }
+vortex-fsst = { version = "0.97.0", path = "./encodings/fsst", default-features = false }
+vortex-functions = { version = "0.97.0", path = "./vortex-functions", default-features = false }
 # Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.
 vortex-hegel = { path = "./vortex-hegel" }
-vortex-io = { version = "0.1.0", path = "./vortex-io", default-features = false }
-vortex-ipc = { version = "0.1.0", path = "./vortex-ipc", default-features = false }
-vortex-json = { version = "0.1.0", path = "./vortex-extensions/vortex-json", default-features = false }
-vortex-layout = { version = "0.1.0", path = "./vortex-layout", default-features = false }
-vortex-mask = { version = "0.1.0", path = "./vortex-mask", default-features = false }
-vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-features = false }
-vortex-onpair = { version = "0.1.0", path = "./encodings/onpair", default-features = false }
-vortex-parquet-variant = { version = "0.1.0", path = "./encodings/parquet-variant" }
-vortex-pco = { version = "0.1.0", path = "./encodings/pco", default-features = false }
-vortex-row = { version = "0.1.0", path = "./vortex-row", default-features = false }
-vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = false }
-vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }
-vortex-session = { version = "0.1.0", path = "./vortex-session", default-features = false }
-vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
-vortex-spatial = { version = "0.1.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
-vortex-temporal = { version = "0.1.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
-vortex-tensor = { version = "0.1.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
-vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
-vortex-uuid = { version = "0.1.0", path = "./vortex-extensions/vortex-uuid", default-features = false }
-vortex-zigzag = { version = "0.1.0", path = "./encodings/zigzag", default-features = false }
-vortex-zstd = { version = "0.1.0", path = "./encodings/zstd", default-features = false }
+vortex-io = { version = "0.97.0", path = "./vortex-io", default-features = false }
+vortex-ipc = { version = "0.97.0", path = "./vortex-ipc", default-features = false }
+vortex-json = { version = "0.97.0", path = "./vortex-extensions/vortex-json", default-features = false }
+vortex-layout = { version = "0.97.0", path = "./vortex-layout", default-features = false }
+vortex-mask = { version = "0.97.0", path = "./vortex-mask", default-features = false }
+vortex-metrics = { version = "0.97.0", path = "./vortex-metrics", default-features = false }
+vortex-onpair = { version = "0.97.0", path = "./encodings/onpair", default-features = false }
+vortex-parquet-variant = { version = "0.97.0", path = "./encodings/parquet-variant" }
+vortex-pco = { version = "0.97.0", path = "./encodings/pco", default-features = false }
+vortex-row = { version = "0.97.0", path = "./vortex-row", default-features = false }
+vortex-scan = { version = "0.97.0", path = "./vortex-scan", default-features = false }
+vortex-sequence = { version = "0.97.0", path = "encodings/sequence", default-features = false }
+vortex-session = { version = "0.97.0", path = "./vortex-session", default-features = false }
+vortex-sparse = { version = "0.97.0", path = "./encodings/sparse", default-features = false }
+vortex-spatial = { version = "0.97.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
+vortex-temporal = { version = "0.97.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
+vortex-tensor = { version = "0.97.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
+vortex-utils = { version = "0.97.0", path = "./vortex-utils", default-features = false }
+vortex-uuid = { version = "0.97.0", path = "./vortex-extensions/vortex-uuid", default-features = false }
+vortex-zigzag = { version = "0.97.0", path = "./encodings/zigzag", default-features = false }
+vortex-zstd = { version = "0.97.0", path = "./encodings/zstd", default-features = false }
 # END crates published by this project
 
 # No version constraints for unpublished crates.
