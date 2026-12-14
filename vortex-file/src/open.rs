@@ -60,6 +60,8 @@ pub struct VortexOpenOptions {
     segment_cache: Option<Arc<dyn SegmentCache>>,
     /// The number of bytes to read when parsing the footer.
     initial_read_size: usize,
+    /// Retain data segments covered by the initial footer read.
+    cache_initial_read: bool,
     /// An optional, externally provided, file size.
     file_size: Option<u64>,
     /// An optional, externally provided, DType.
@@ -86,6 +88,7 @@ pub trait OpenOptionsSessionExt:
             session: self.session(),
             segment_cache: None,
             initial_read_size: INITIAL_READ_SIZE,
+            cache_initial_read: true,
             file_size: None,
             dtype: None,
             footer: None,
@@ -117,6 +120,15 @@ impl VortexOpenOptions {
         self
     }
 
+    /// Reuse complete data segments covered by the initial footer read (enabled by default).
+    ///
+    /// Disable this for sparse scans to avoid retaining the footer buffer or populating
+    /// the configured segment cache with data that the scan may never request.
+    pub fn with_initial_read_cache(mut self, cache_initial_read: bool) -> Self {
+        self.cache_initial_read = cache_initial_read;
+        self
+    }
+
     /// Cache the file's [`LayoutReader`](vortex_layout::LayoutReader) and V2
     /// [`ScanCache`](vortex_scan::prepare::ScanCache) between scans.
     ///
@@ -131,7 +143,7 @@ impl VortexOpenOptions {
     /// Configure a custom [`SegmentCache`].
     ///
     /// The cache is checked before the underlying file segment source. Segments covered by the
-    /// initial footer read are also inserted into an internal first-read cache.
+    /// initial footer read are cached unless [`Self::with_initial_read_cache`] disables this.
     pub fn with_segment_cache(mut self, segment_cache: Arc<dyn SegmentCache>) -> Self {
         self.segment_cache = Some(segment_cache);
         self
@@ -140,7 +152,8 @@ impl VortexOpenOptions {
     /// Disable the configured segment cache.
     ///
     /// This is useful when deriving an opener for a source whose buffers have different memory
-    /// placement requirements from the configured host cache.
+    /// placement requirements from the configured host cache. This does not change
+    /// [`Self::with_initial_read_cache`].
     pub fn without_segment_cache(mut self) -> Self {
         self.segment_cache = None;
         self
@@ -404,11 +417,12 @@ impl VortexOpenOptions {
         // size of the actual data source (see issue #8819).
         footer.validate_file_size(file_size)?;
 
-        // If the initial read happened to cover any segments, then we can populate the
-        // segment cache
-        let initial_offset = file_size - (deserializer.buffer().len() as u64);
-        let initial_segments =
-            Self::collect_initial_segments(initial_offset, deserializer.buffer(), &footer)?;
+        let initial_segments = if self.cache_initial_read {
+            let initial_offset = file_size - deserializer.buffer().len() as u64;
+            Self::collect_initial_segments(initial_offset, deserializer.buffer(), &footer)?
+        } else {
+            HashMap::default()
+        };
 
         Ok(FooterRead {
             footer,
@@ -603,6 +617,36 @@ mod tests {
             // SAFETY: ptr and layout came from Global.
             unsafe { Global.deallocate(ptr, layout) }
         }
+    }
+
+    #[tokio::test]
+    async fn initial_read_cache_can_be_disabled() -> VortexResult<()> {
+        let session = test_session();
+        let mut buf = ByteBufferMut::empty();
+        let array = Buffer::from((0i32..64).collect::<Vec<_>>()).into_array();
+        session
+            .write_options()
+            .write(&mut buf, array.to_array_stream())
+            .await?;
+        let bytes = ByteBuffer::from(buf);
+        for reuse in [true, false] {
+            let total_read = Arc::new(AtomicUsize::new(0));
+            let reader = CountingRead {
+                inner: bytes.clone(),
+                total_read: Arc::clone(&total_read),
+                first_read_len: Arc::new(AtomicUsize::new(0)),
+                reads: Arc::new(Mutex::new(Vec::new())),
+            };
+            let mut options = session.open_options().with_initial_read_size(bytes.len());
+            if !reuse {
+                options = options.with_initial_read_cache(false);
+            }
+            let file = options.open_read(reader).await?;
+            let before = total_read.load(Ordering::Relaxed);
+            file.segment_source().request(SegmentId::from(0)).await?;
+            assert_eq!(total_read.load(Ordering::Relaxed) > before, !reuse);
+        }
+        Ok(())
     }
 
     #[tokio::test]
