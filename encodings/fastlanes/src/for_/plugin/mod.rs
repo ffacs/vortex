@@ -3,12 +3,16 @@
 
 //! ArrayPlugin implementation for FoR.
 
+use std::ops::Range;
+
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::EncodingRangeRead;
 use vortex_array::VTable;
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -92,6 +96,26 @@ impl ArrayPlugin for FoRPlugin {
             FoRReferences::Global(reference) => v1::serialize(view, reference),
             FoRReferences::Blocked(references) => v2::serialize(view, references),
         }))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        _metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != for_v1_id() {
+            return Ok(None);
+        }
+        Ok(Some(EncodingRangeRead::row_aligned(
+            row_range,
+            row_count,
+            dtype.clone(),
+            [],
+        )))
     }
 
     fn deserialize(

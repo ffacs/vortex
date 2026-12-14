@@ -94,6 +94,15 @@ fn v2_roundtrip(#[case] range: std::ops::Range<usize>) -> VortexResult<()> {
         .array_serialize(&array)?
         .ok_or_else(|| vortex_err!("FoR must serialize"))?;
     assert_eq!(serialization.serialized_id, for_v2_id());
+    let plan = FoRPlugin.plan_range_read(
+        serialization.serialized_id,
+        &serialization.metadata,
+        1..2,
+        array.len(),
+        array.dtype(),
+        &SESSION,
+    )?;
+    assert!(plan.is_none());
     assert_eq!(
         v2::FoRV2Metadata::decode(serialization.metadata.as_slice())?.offset,
         u32::try_from(range.start % 1024)?

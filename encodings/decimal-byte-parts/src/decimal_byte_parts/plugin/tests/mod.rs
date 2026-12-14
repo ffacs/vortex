@@ -198,13 +198,19 @@ fn serde_round_trip(#[case] array: VortexResult<DecimalBytePartsArray>) -> Vorte
     } else {
         decimal_byte_parts_v2_id()
     };
-    assert_eq!(
-        session
-            .array_serialize(&array)?
-            .vortex_expect("byte parts arrays are serializable")
-            .serialized_id,
-        expected_id
-    );
+    let serialized = session
+        .array_serialize(&array)?
+        .vortex_expect("byte parts arrays are serializable");
+    assert_eq!(serialized.serialized_id, expected_id);
+    let plan = DecimalBytePartsPlugin.plan_range_read(
+        serialized.serialized_id,
+        &serialized.metadata,
+        0..1,
+        array.len(),
+        array.dtype(),
+        &session,
+    )?;
+    assert_eq!(plan.is_some(), lower_part_count == 0);
 
     let decoded = serialize_and_decode(&array, &session)?;
 

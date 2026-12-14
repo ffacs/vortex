@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`ALPRD`].
 
+use std::ops::Range;
+
 use itertools::Itertools;
 use prost::Message;
 use vortex_array::Array;
@@ -12,6 +14,7 @@ use vortex_array::ArrayParts;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
@@ -69,6 +72,34 @@ impl ArrayPlugin for ALPRD {
             ArrayPlugin::id(self),
             array.array(),
             metadata,
+        )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        let metadata = ALPRDMetadata::decode(metadata)?;
+        if metadata.patches.is_some() {
+            return Ok(None);
+        }
+        let left = DType::Primitive(metadata.get_left_parts_ptype()?, dtype.nullability());
+        let right = match dtype {
+            DType::Primitive(PType::F32, _) => DType::Primitive(PType::U32, Nullability::NonNullable),
+            DType::Primitive(PType::F64, _) => DType::Primitive(PType::U64, Nullability::NonNullable),
+            _ => return Ok(None),
+        };
+
+        Ok(Some(EncodingRangeRead::row_aligned(
+            row_range, row_count, left, [right],
         )))
     }
 

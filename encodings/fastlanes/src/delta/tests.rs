@@ -22,6 +22,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::SliceArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
@@ -342,6 +343,39 @@ fn delta_serialize_rejects_trailing_chunks() -> VortexResult<()> {
     )?
     .into_array();
     assert!(serde_roundtrip(&truncated, &session).is_err());
+    Ok(())
+}
+
+#[test]
+fn delta_only_partial_decode_accepts_a_subset_of_the_stored_chunks() -> VortexResult<()> {
+    let session = session();
+    let mut ctx = session.create_execution_ctx();
+    let source = PrimitiveArray::from_iter(0..1500i32);
+    let delta = Delta::try_from_primitive_array(&source, &mut ctx)?;
+    let write_ctx = ArrayContext::empty();
+    let buffers = delta
+        .as_array()
+        .serialize(&write_ctx, &session, &SerializeOptions::default())?;
+    let tree = buffers[buffers.len() - 2].clone();
+    let read_ctx = ReadContext::new(write_ctx.to_ids());
+
+    // Simulate a range read of only the last (padded) chunk with the original metadata.
+    let handles = [delta.bases(), delta.deltas()]
+        .into_iter()
+        .map(|child| {
+            let buffer = &child.buffers()[0];
+            BufferHandle::new_host(buffer.slice(buffer.len() / 2..))
+        })
+        .collect();
+    let serialized = SerializedArray::from_flatbuffer_with_buffers(tree, handles)?;
+    let len = source.len() - FL_CHUNK_SIZE;
+    assert!(
+        serialized
+            .decode(source.dtype(), len, &read_ctx, &session)
+            .is_err()
+    );
+    let decoded = serialized.decode_partial(source.dtype(), len, &read_ctx, &session)?;
+    assert_arrays_eq!(decoded, source.slice(FL_CHUNK_SIZE..1500)?, &mut ctx);
     Ok(())
 }
 

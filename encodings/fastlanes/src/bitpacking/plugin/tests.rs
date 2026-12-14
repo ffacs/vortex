@@ -172,6 +172,15 @@ fn v2_roundtrip(
         .array_serialize(array.as_array())?
         .ok_or_else(|| vortex_err!("BitPacked must serialize"))?;
     assert_eq!(serialization.serialized_id, bitpacked_v2_id());
+    let plan = BitPackedPlugin.plan_range_read(
+        serialization.serialized_id,
+        &serialization.metadata,
+        1..2,
+        array.len(),
+        array.dtype(),
+        &PLUGIN_SESSION,
+    )?;
+    assert!(plan.is_none());
     let metadata = BitPackedV2Metadata::decode(serialization.metadata.as_slice())?;
     assert_eq!(metadata.offset, 0);
     assert_eq!(

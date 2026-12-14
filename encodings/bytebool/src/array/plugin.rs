@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`ByteBool`].
 
+use std::ops::Range;
+
 use vortex_array::Array;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
@@ -10,8 +12,10 @@ use vortex_array::ArrayParts;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -41,6 +45,21 @@ impl ArrayPlugin for ByteBool {
             array,
             vec![],
         )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        _metadata: &[u8],
+        row_range: Range<usize>,
+        _row_count: usize,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        Ok(EncodingRangeRead::fixed_width(row_range, 1))
     }
 
     fn deserialize(

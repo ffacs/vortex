@@ -4,6 +4,7 @@
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_buffer::ByteBuffer;
@@ -11,6 +12,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
+use crate::EncodingRangeRead;
 use crate::array::ArrayId;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
@@ -176,6 +178,23 @@ pub trait ArrayPlugin: 'static + Send + Sync {
         parts: ArrayDeserialization<'_>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef>;
+
+    /// Plan a partial read of the given wire representation for a logical range of rows.
+    ///
+    /// Return `Ok(None)` to read the entire segment if this representation or its metadata
+    /// does not support partial decoding. The layout reader validates the requested buffers
+    /// and recursively plans child reads before issuing any partial data reads.
+    fn plan_range_read(
+        &self,
+        _serialized_id: ArrayId,
+        _metadata: &[u8],
+        _row_range: Range<usize>,
+        _row_count: usize,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        Ok(None)
+    }
 
     /// Can this plugin emit an array with the given encoding.
     ///

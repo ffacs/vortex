@@ -5,11 +5,15 @@
 //!
 //! The plugin restores the [part layout](crate) on read and writes the stored integer child.
 
+use std::ops::Range;
+
+use prost::Message as _;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
@@ -18,6 +22,7 @@ use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::decimal::copy_to_canonical_width;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::PType;
 use vortex_array::match_each_signed_integer_ptype;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -109,6 +114,29 @@ impl ArrayPlugin for DecimalBytePartsPlugin {
             v2::serialize(view)?
         };
         Ok(Some(serialized))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != decimal_byte_parts_v1_id() {
+            return Ok(None);
+        }
+        let metadata = v1::DecimalBytePartsMetadata::decode(metadata)?;
+        if metadata.lower_part_count != 0 {
+            return Ok(None);
+        }
+        let ptype = PType::try_from(metadata.zeroth_child_ptype)?;
+        let msp = DType::Primitive(ptype, dtype.nullability());
+        Ok(Some(EncodingRangeRead::row_aligned(
+            row_range, row_count, msp, [],
+        )))
     }
 
     fn deserialize(

@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`Dict`].
 
+use std::ops::Range;
+
 use prost::Message;
 use smallvec::smallvec;
 use vortex_error::VortexResult;
@@ -19,6 +21,8 @@ use crate::ArrayParts;
 use crate::ArrayPlugin;
 use crate::ArrayRef;
 use crate::ArraySerialization;
+use crate::ChildRangeRead;
+use crate::EncodingRangeRead;
 use crate::IntoArray;
 use crate::VTable;
 use crate::arrays::Dict;
@@ -65,6 +69,29 @@ impl ArrayPlugin for Dict {
         )))
     }
 
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        let metadata = DictMetadata::decode(metadata)?;
+        let codes_nullable = metadata
+            .is_nullable_codes
+            .map(Nullability::from)
+            .unwrap_or_else(|| dtype.nullability());
+        let codes_dtype = DType::Primitive(metadata.get_codes_ptype()?, codes_nullable);
+        let mut plan = EncodingRangeRead::row_aligned(row_range, row_count, codes_dtype, []);
+        plan.children.push(ChildRangeRead::Full);
+        Ok(Some(plan))
+    }
+
     fn deserialize(
         &self,
         parts: ArrayDeserialization<'_>,
@@ -103,8 +130,10 @@ impl ArrayPlugin for Dict {
             .unwrap_or_else(|| dtype.nullability());
         let codes_dtype = DType::Primitive(codes_ptype, codes_nullable);
         let codes = children.get(0, &codes_dtype, len)?;
-        let values = children.get(1, dtype, metadata.values_len as usize)?;
-        let all_values_referenced = metadata.all_values_referenced.unwrap_or(false);
+        // Only the codes are sliced. They may now reference a subset of the dictionary.
+        let values = children.get_full(1, dtype, metadata.values_len as usize)?;
+        let all_values_referenced =
+            !children.is_partial_decode() && metadata.all_values_referenced.unwrap_or(false);
 
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),

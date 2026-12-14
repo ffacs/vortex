@@ -20,6 +20,8 @@
 
 mod stored;
 
+use std::ops::Range;
+
 use prost::Message;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -30,6 +32,7 @@ use vortex_session::VortexSession;
 use self::stored::StoredDecimal;
 use super::Decimal;
 use crate::ArrayRef;
+use crate::EncodingRangeRead;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::array::Array;
@@ -41,6 +44,7 @@ use crate::array::VTable;
 use crate::arrays::Widen;
 use crate::arrays::WidenArray;
 use crate::arrays::decimal::DecimalDataParts;
+use crate::dtype::DType;
 use crate::dtype::DecimalType;
 use crate::stats::Precision;
 
@@ -91,6 +95,26 @@ impl ArrayPlugin for Decimal {
             array,
             metadata.encode_to_vec(),
         )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        _row_count: usize,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        // Legacy nodes can store a different width than the dtype's canonical width.
+        let values_type = DecimalMetadata::decode(metadata)?.get_values_type()?;
+        Ok(EncodingRangeRead::fixed_width(
+            row_range,
+            values_type.byte_width(),
+        ))
     }
 
     fn deserialize(

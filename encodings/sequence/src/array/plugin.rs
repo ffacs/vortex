@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`Sequence`].
 
+use std::ops::Range;
+
 use prost::Message;
 use vortex_array::Array;
 use vortex_array::ArrayDeserialization;
@@ -12,8 +14,10 @@ use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::ArraySlots;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::ValidityRangeRead;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::Scalar;
@@ -54,6 +58,26 @@ impl ArrayPlugin for Sequence {
             ArrayPlugin::id(self),
             array.array(),
             metadata.encode_to_vec(),
+        )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        _metadata: &[u8],
+        _row_range: Range<usize>,
+        row_count: usize,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        // The serialized base denotes row zero. Keep its coordinates without reading any buffers.
+        Ok(Some(EncodingRangeRead::leaf(
+            0..row_count,
+            vec![],
+            ValidityRangeRead::None,
         )))
     }
 

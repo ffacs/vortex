@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`Primitive`].
 
+use std::ops::Range;
+
 use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -18,11 +20,13 @@ use crate::ArrayParts;
 use crate::ArrayPlugin;
 use crate::ArrayRef;
 use crate::ArraySerialization;
+use crate::EncodingRangeRead;
 use crate::IntoArray;
 use crate::VTable;
 use crate::arrays::Primitive;
 use crate::arrays::fixed_width::vtable as fixed_width;
 use crate::arrays::primitive::PrimitiveData;
+use crate::dtype::DType;
 use crate::dtype::PType;
 
 impl ArrayPlugin for Primitive {
@@ -45,6 +49,25 @@ impl ArrayPlugin for Primitive {
             array,
             vec![],
         )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        _metadata: &[u8],
+        row_range: Range<usize>,
+        _row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        let DType::Primitive(ptype, _) = dtype else {
+            return Ok(None);
+        };
+
+        Ok(EncodingRangeRead::fixed_width(row_range, ptype.byte_width()))
     }
 
     fn deserialize(

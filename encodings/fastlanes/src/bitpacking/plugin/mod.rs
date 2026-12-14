@@ -5,12 +5,19 @@
 //!
 //! [`BitPackedPlugin`] owns serde for `fastlanes.bitpacked` and `fastlanes.bitpacked.v2`.
 
+use std::ops::Range;
+
+use prost::Message;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayId;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::ArrayVTable;
+use vortex_array::BufferSubRange;
+use vortex_array::EncodingRangeRead;
+use vortex_array::ValidityRangeRead;
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -20,6 +27,7 @@ use vortex_session::registry::CachedId;
 use crate::BitPacked;
 use crate::BitPackedArrayExt;
 use crate::BitWidthsView;
+use crate::FL_CHUNK_SIZE;
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +104,45 @@ impl ArrayPlugin for BitPackedPlugin {
             BitWidthsView::Blocked(block_offsets) => v2::serialize(array, view, block_offsets)?,
         };
         Ok(Some(serialization))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        _row_count: usize,
+        _dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != bitpacked_v1_id() {
+            return Ok(None);
+        }
+        let metadata = v1::BitPackedMetadata::decode(metadata)?;
+        let offset = metadata.offset as usize;
+        if metadata.patches.is_some() || metadata.bit_width > 64 || offset >= FL_CHUNK_SIZE {
+            return Ok(None);
+        }
+
+        // Preserve the serialized offset by skipping whole blocks of logical rows.
+        let first_block = row_range.start / FL_CHUNK_SIZE;
+        let Some(physical_end) = offset.checked_add(row_range.end) else {
+            return Ok(None);
+        };
+        let block_end = physical_end.div_ceil(FL_CHUNK_SIZE);
+        let bytes_per_block = (FL_CHUNK_SIZE / 8) * metadata.bit_width as usize;
+        let Some(byte_start) = first_block.checked_mul(bytes_per_block) else {
+            return Ok(None);
+        };
+        let Some(byte_end) = block_end.checked_mul(bytes_per_block) else {
+            return Ok(None);
+        };
+
+        Ok(Some(EncodingRangeRead::leaf(
+            first_block * FL_CHUNK_SIZE..row_range.end,
+            vec![BufferSubRange::Range(byte_start..byte_end)],
+            ValidityRangeRead::Optional,
+        )))
     }
 
     fn deserialize(

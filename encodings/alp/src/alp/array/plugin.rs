@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`ALP`], which reads and writes the `vortex.alp` form.
 
+use std::ops::Range;
+
 use prost::Message;
 use vortex_array::Array;
 use vortex_array::ArrayDeserialization;
@@ -11,6 +13,7 @@ use vortex_array::ArrayParts;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
@@ -58,6 +61,32 @@ impl ArrayPlugin for ALP {
             ArrayPlugin::id(self),
             array.array(),
             metadata,
+        )))
+    }
+
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        if ALPMetadata::decode(metadata)?.patches.is_some() {
+            return Ok(None);
+        }
+        let encoded = match dtype {
+            DType::Primitive(PType::F32, n) => DType::Primitive(PType::I32, *n),
+            DType::Primitive(PType::F64, n) => DType::Primitive(PType::I64, *n),
+            _ => return Ok(None),
+        };
+
+        Ok(Some(EncodingRangeRead::row_aligned(
+            row_range, row_count, encoded, [],
         )))
     }
 

@@ -37,6 +37,8 @@ mod plugin;
 pub use plugin::*;
 mod probe;
 pub use probe::*;
+mod range_read;
+pub use range_read::*;
 
 mod foreign;
 pub(crate) use foreign::*;

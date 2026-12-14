@@ -3,6 +3,8 @@
 
 //! [`ArrayPlugin`] implementation for [`Delta`].
 
+use std::ops::Range;
+
 use prost::Message;
 use vortex_array::Array;
 use vortex_array::ArrayDeserialization;
@@ -11,8 +13,13 @@ use vortex_array::ArrayParts;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::ChildRangeRead;
+use vortex_array::EncodingRangeRead;
 use vortex_array::IntoArray;
+use vortex_array::RangeDecodeInfo;
 use vortex_array::VTable;
+use vortex_array::ValidityRangeRead;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -67,6 +74,56 @@ impl ArrayPlugin for Delta {
         )))
     }
 
+    fn plan_range_read(
+        &self,
+        serialized_id: ArrayId,
+        metadata: &[u8],
+        row_range: Range<usize>,
+        row_count: usize,
+        dtype: &DType,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<EncodingRangeRead>> {
+        if serialized_id != ArrayPlugin::id(self) {
+            return Ok(None);
+        }
+        let metadata = DeltaMetadata::decode(metadata)?;
+        if metadata.offset != 0 || !dtype.is_int() || row_range.end > row_count {
+            return Ok(None);
+        }
+        let deltas_len = usize::try_from(metadata.deltas_len)?;
+        if row_count.checked_next_multiple_of(FL_CHUNK_SIZE) != Some(deltas_len) {
+            return Ok(None);
+        }
+
+        // Both children store whole chunks, including padding in the last chunk. Validity
+        // follows the logical rows only. The chunk count bounds all products below.
+        let lanes = lane_count(PType::try_from(dtype)?);
+        let first = row_range.start / FL_CHUNK_SIZE;
+        let end = row_range.end.div_ceil(FL_CHUNK_SIZE);
+        let start_row = first * FL_CHUNK_SIZE;
+        Ok(Some(EncodingRangeRead {
+            buffer_sub_ranges: vec![],
+            children: vec![
+                ChildRangeRead::RecurseExact {
+                    row_range: first * lanes..end * lanes,
+                    row_count: deltas_len / FL_CHUNK_SIZE * lanes,
+                    dtype: dtype.as_nonnullable(),
+                },
+                ChildRangeRead::RecurseExact {
+                    row_range: start_row..end * FL_CHUNK_SIZE,
+                    row_count: deltas_len,
+                    dtype: dtype.as_nonnullable(),
+                },
+            ],
+            decode_info: RangeDecodeInfo::Rows(start_row..row_range.end),
+            validity: if metadata.has_validity {
+                ValidityRangeRead::Optional
+            } else {
+                ValidityRangeRead::None
+            },
+        }))
+    }
+
     fn deserialize(
         &self,
         parts: ArrayDeserialization<'_>,
@@ -112,18 +169,29 @@ impl ArrayPlugin for Delta {
         );
         let lanes = lane_count(PType::try_from(dtype)?);
 
-        let deltas_len = usize::try_from(metadata.deltas_len)
+        let stored_deltas_len = usize::try_from(metadata.deltas_len)
             .map_err(|_| vortex_err!("deltas_len {} overflowed usize", metadata.deltas_len))?;
-        let canonical_deltas_len = offset
+        let deltas_len = offset
             .checked_add(len)
             .and_then(|end| end.checked_next_multiple_of(FL_CHUNK_SIZE))
             .ok_or_else(|| vortex_err!("DeltaArray offset + len overflowed usize"))?;
-        vortex_ensure_eq!(
-            deltas_len,
-            canonical_deltas_len,
-            "DeltaArray deltas length must be (offset + len) rounded up to a multiple of \
-             {FL_CHUNK_SIZE}",
-        );
+        if children.is_partial_decode() {
+            // Metadata still describes the original array. The range planner selected a
+            // subset of its chunks and left the last selected chunk padded.
+            vortex_ensure!(
+                offset == 0
+                    && stored_deltas_len.is_multiple_of(FL_CHUNK_SIZE)
+                    && deltas_len <= stored_deltas_len,
+                "DeltaArray partial read requires whole chunks within the stored deltas",
+            );
+        } else {
+            vortex_ensure_eq!(
+                stored_deltas_len,
+                deltas_len,
+                "DeltaArray deltas length must be (offset + len) rounded up to a multiple of \
+                 {FL_CHUNK_SIZE}",
+            );
+        }
         let bases_len = deltas_len / FL_CHUNK_SIZE * lanes;
 
         let bases = children.get(0, &dtype.as_nonnullable(), bases_len)?;
