@@ -154,8 +154,8 @@ impl VTable for Encrypted {
             "Encrypted layout must not own segments"
         );
         vortex_ensure!(
-            children.nchildren() == 1,
-            "Encrypted layout requires one data child"
+            children.nchildren() >= 1,
+            "Encrypted layout requires its data child"
         );
         let child = children.child(0, dtype)?;
         vortex_ensure!(
@@ -242,6 +242,61 @@ mod tests {
                 .new_reader("".into(), source, &session, &context)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_layout_ignores_trailing_children_and_rejects_empty() -> VortexResult<()> {
+        use vortex_layout::LayoutChildren;
+        use vortex_layout::LayoutRef;
+
+        use super::EncryptedLayoutEncoding;
+
+        #[derive(Clone)]
+        struct VecChildren(Vec<LayoutRef>);
+
+        impl LayoutChildren for VecChildren {
+            fn to_arc(&self) -> Arc<dyn LayoutChildren> {
+                Arc::new(self.clone())
+            }
+
+            fn child(&self, idx: usize, _dtype: &DType) -> VortexResult<LayoutRef> {
+                Ok(Arc::clone(&self.0[idx]))
+            }
+
+            fn child_row_count(&self, idx: usize) -> u64 {
+                self.0[idx].row_count()
+            }
+
+            fn nchildren(&self) -> usize {
+                self.0.len()
+            }
+        }
+
+        let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+        let data_child =
+            FlatLayout::new(8, dtype.clone(), SegmentId::from(0), ReadContext::new([]))
+                .into_layout();
+        let trailing_child =
+            FlatLayout::new(99, dtype.clone(), SegmentId::from(7), ReadContext::new([]))
+                .into_layout();
+        let ctx = ReadContext::new([]);
+
+        let err = EncryptedLayoutEncoding
+            .build(&dtype, 8, &[0, 0][..0], vec![], &VecChildren(vec![]), &ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("requires its data child"), "{err}");
+
+        let built = EncryptedLayoutEncoding.build(
+            &dtype,
+            8,
+            &[],
+            vec![],
+            &VecChildren(vec![data_child, trailing_child]),
+            &ctx,
+        )?;
+        assert_eq!(built.row_count(), 8);
+        assert_eq!(built.nchildren(), 1);
         Ok(())
     }
 }

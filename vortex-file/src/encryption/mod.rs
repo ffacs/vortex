@@ -23,8 +23,10 @@
 //!
 //! # Single-key files
 //!
-//! The on-disk format follows [Vortex PR 12791](https://github.com/vortex-data/vortex/pull/12791)
-//! at commit `4f0cc2c2`. The reader authenticates every encrypted segment before returning data.
+//! This crate supports single-key encrypted Vortex files without postscript user metadata (since
+//! `Postscript` user metadata is not supported in this release; the footer's authenticated
+//! postscript binding therefore encodes a zero user-metadata count). The reader authenticates every
+//! encrypted metadata and data segment before returning data.
 //!
 //! ```rust
 //! use std::sync::Arc;
@@ -159,12 +161,12 @@ impl Debug for EncryptionKey {
 
 /// Resolves the [`EncryptionKey`] for the key metadata stored in an encrypted file.
 ///
-/// Implementations typically look the key up in a key management service. Each key is retrieved
-/// at most once per opened file. This version requires the same key for every segment.
-/// Implementations must return an error if the key is unknown. A wrong key is detected when the
-/// first segment fails to decrypt. An error is kept for the rest of the opened file, so every
-/// segment that needs the key fails with it, and a transient failure, such as an unavailable key
-/// management service, requires the file to be opened again.
+/// Implementations typically look the key up in a key management service. The file's key is
+/// retrieved at most once per opened file and reused across the footer and data segments.
+/// Implementations must return an error if the key is unknown; retrieval failures fail the open,
+/// and a transient failure, such as an unavailable key management service, requires opening the
+/// file again. A wrong key is detected when the footer (or the first decrypted data segment when an
+/// external footer is supplied) fails AES-GCM authentication.
 ///
 /// The key metadata comes from the file, which may have been tampered with: only return keys
 /// that the file is allowed to be encrypted with, since a key that an attacker also holds lets
@@ -347,6 +349,11 @@ impl FileEncryption {
 
     /// Create the cipher for the segments of an existing file that use `spec`.
     pub(crate) fn cipher_for_spec(&self, spec: &EncryptionSpec) -> VortexResult<SegmentCipher> {
+        if spec.algorithm != self.algorithm {
+            vortex_bail!(
+                "The file's encryption algorithm does not match the FileEncryption algorithm"
+            );
+        }
         if spec.requires_aad_prefix != self.aad_prefix.is_some() {
             vortex_bail!(
                 "The file's encryption spec and the FileEncryption disagree on whether an AAD \

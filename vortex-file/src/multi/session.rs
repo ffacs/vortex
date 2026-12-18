@@ -9,7 +9,9 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::Weak;
 
+use vortex_io::filesystem::FileSystem;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 
@@ -45,24 +47,65 @@ impl Hash for DecryptionCacheKey {
     }
 }
 
-/// Identifies a cached footer entry by file path and optional static decryption credentials.
+/// Retains the `ArcInner` control block of an explicit [`FileSystem`] so its allocation address
+/// cannot be reused while cached entries exist, without keeping the `FileSystem` itself alive.
+#[derive(Clone)]
+struct FsScope(Weak<dyn FileSystem>);
+
+impl PartialEq for FsScope {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(self.0.as_ptr(), other.0.as_ptr())
+    }
+}
+
+impl Eq for FsScope {}
+
+impl Hash for FsScope {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.0.as_ptr() as *const () as usize).hash(state);
+    }
+}
+
+/// Identifies a cached footer entry by filesystem scope, listing path, optional reader URI, known
+/// file size, and optional static decryption credentials.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FooterCacheKey {
+    fs: Option<FsScope>,
     path: String,
+    uri: Option<Arc<str>>,
+    file_size: Option<u64>,
     decryption: Option<DecryptionCacheKey>,
 }
 
 impl FooterCacheKey {
-    pub(crate) fn plaintext(path: &str) -> Self {
+    pub(crate) fn plaintext(
+        fs: Option<Weak<dyn FileSystem>>,
+        path: &str,
+        uri: Option<Arc<str>>,
+        file_size: Option<u64>,
+    ) -> Self {
         Self {
+            fs: fs.map(FsScope),
             path: path.to_string(),
+            uri,
+            file_size,
             decryption: None,
         }
     }
 
-    pub(crate) fn encrypted(path: &str, key: EncryptionKey, aad_prefix: Option<Arc<[u8]>>) -> Self {
+    pub(crate) fn encrypted(
+        fs: Option<Weak<dyn FileSystem>>,
+        path: &str,
+        uri: Option<Arc<str>>,
+        file_size: Option<u64>,
+        key: EncryptionKey,
+        aad_prefix: Option<Arc<[u8]>>,
+    ) -> Self {
         Self {
+            fs: fs.map(FsScope),
             path: path.to_string(),
+            uri,
+            file_size,
             decryption: Some(DecryptionCacheKey { key, aad_prefix }),
         }
     }
@@ -70,9 +113,12 @@ impl FooterCacheKey {
 
 /// Session state for multi-file scanning.
 ///
-/// Provides a shared, in-memory footer cache so that repeated scans over the same files
-/// avoid redundant footer I/O. The cache is bounded by size and lives as long as
-/// the [`VortexSession`](vortex_session::VortexSession).
+/// Provides a shared, in-memory footer cache so that repeated scans over the same immutable files
+/// avoid redundant footer I/O. Cached entries assume that a file at a given filesystem, path, and
+/// byte size is immutable for the lifetime of the session; replacing an object in place with
+/// another object of the exact same byte size at the same path can retain the previously cached
+/// footer. The cache is bounded by size and lives as long as the
+/// [`VortexSession`](vortex_session::VortexSession).
 ///
 /// # Future Work
 ///
@@ -109,11 +155,6 @@ impl Debug for MultiFileSession {
 }
 
 impl MultiFileSession {
-    /// Retrieve a cached footer for the given unencrypted file path.
-    pub fn get_footer(&self, path: &str) -> Option<Footer> {
-        self.footer_cache.get(&FooterCacheKey::plaintext(path))
-    }
-
     /// Retrieve a cached footer for the given cache key.
     pub(crate) fn get_cached(&self, key: &FooterCacheKey) -> Option<Footer> {
         self.footer_cache.get(key)

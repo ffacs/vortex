@@ -104,6 +104,10 @@ impl FooterSerializer {
     ///
     /// This is required to serialize the footer of a file with encrypted segments, so that a
     /// standalone footer does not leak the file's metadata in plaintext.
+    ///
+    /// Callers must supply the original file's key bytes and exact `aad_prefix` (if bound):
+    /// because [`Footer`] does not retain raw key or external prefix bytes, matching
+    /// `key_metadata` and prefix presence cannot verify credential equality.
     pub fn with_encryption(self, encryption: &FileEncryption) -> VortexResult<Self> {
         encryption.validate()?;
         // Readers require the footer segments to be protected by the footer's own footer key

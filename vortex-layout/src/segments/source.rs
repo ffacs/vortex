@@ -47,23 +47,30 @@ pub trait SegmentSource: 'static + Send + Sync {
     /// should override this method to avoid the full-segment I/O. The returned range has no
     /// alignment guarantee beyond byte alignment.
     fn request_range(&self, id: SegmentId, range: Range<usize>) -> SegmentFuture {
-        let future = self.request(id);
-        async move {
-            let buffer = future.await?;
-            if range.start > range.end || range.end > buffer.len() {
-                vortex_bail!(
-                    "Segment {} range {}..{} out of bounds for buffer of length {}",
-                    id,
-                    range.start,
-                    range.end,
-                    buffer.len()
-                );
-            }
-            let buffer = buffer.ensure_aligned(Alignment::none())?;
-            Ok(buffer.slice(range))
-        }
-        .boxed()
+        slice_segment_future(self.request(id), id, range)
     }
+}
+
+pub(super) fn slice_segment_future(
+    future: SegmentFuture,
+    id: SegmentId,
+    range: Range<usize>,
+) -> SegmentFuture {
+    async move {
+        let buffer = future.await?;
+        if range.start > range.end || range.end > buffer.len() {
+            vortex_bail!(
+                "Segment {} range {}..{} out of bounds for buffer of length {}",
+                id,
+                range.start,
+                range.end,
+                buffer.len()
+            );
+        }
+        let buffer = buffer.ensure_aligned(Alignment::none())?;
+        Ok(buffer.slice(range))
+    }
+    .boxed()
 }
 
 #[cfg(test)]

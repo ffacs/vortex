@@ -23,6 +23,7 @@ use vortex_layout::segments::NoOpSegmentCache;
 use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentCacheSourceAdapter;
 use vortex_layout::segments::SegmentId;
+use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::SharedSegmentSource;
 use vortex_layout::session::LayoutSessionExt;
 use vortex_metrics::DefaultMetricsRegistry;
@@ -235,7 +236,15 @@ impl VortexOpenOptions {
         pin_mut!(future);
         match future.as_mut().now_or_never() {
             Some(result) => result,
-            None => block_on(future),
+            None => {
+                if futures::executor::enter().is_err() {
+                    vortex_bail!(
+                        "Key retrieval requires asynchronous progress; \
+                         use open_buffer_async or open_read"
+                    );
+                }
+                block_on(future)
+            }
         }
     }
 
@@ -247,6 +256,15 @@ impl VortexOpenOptions {
         let resolver = CipherResolver::new(self.decryption.clone());
         let buffer: ByteBuffer = buffer.into();
 
+        if let Some(file_size) = self.file_size
+            && file_size > buffer.len() as u64
+        {
+            vortex_bail!(
+                "Declared file size {file_size} exceeds buffer length {}",
+                buffer.len()
+            );
+        }
+
         if self.segment_cache.is_some() {
             tracing::warn!("segment cache is ignored for in-memory `open_buffer`");
         }
@@ -255,13 +273,11 @@ impl VortexOpenOptions {
         }
 
         let cache_layout_reader = self.cache_layout_reader;
-        let mut opts = self
-            .with_initial_read_size(0)
-            .with_file_size(buffer.len() as u64);
+        let mut opts = self.with_initial_read_size(0);
 
         let footer = match opts.footer.take() {
             Some(footer) => {
-                footer.validate_file_size(buffer.len() as u64)?;
+                footer.validate_file_size(opts.file_size.unwrap_or(buffer.len() as u64))?;
                 footer
             }
             None => opts.read_footer(&buffer, &resolver).await?,
@@ -336,12 +352,19 @@ impl VortexOpenOptions {
         let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels);
 
         // Create a segment source backed by the VortexRead implementation.
-        let segment_source = Arc::new(SharedSegmentSource::new(FileSegmentSource::open(
+        // Encrypted files wrap the outer `DecryptingSegmentSource` in `SharedSegmentSource`, so
+        // only plaintext files need an inner `SharedSegmentSource` here.
+        let file_source = FileSegmentSource::open(
             Arc::clone(footer.segment_map()),
             reader,
             self.session.handle(),
             metrics,
-        )));
+        );
+        let segment_source: Arc<dyn SegmentSource> = if footer.file_encryption().is_some() {
+            Arc::new(file_source)
+        } else {
+            Arc::new(SharedSegmentSource::new(file_source))
+        };
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
         let segment_source = Arc::new(SegmentCacheSourceAdapter::new(

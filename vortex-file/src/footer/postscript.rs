@@ -32,8 +32,8 @@ impl Postscript {
 }
 
 /// Encode the postscript entries that a protected footer authenticates through its additional
-/// authenticated data: whether the dtype and statistics segments are present, followed by the
-/// zero `u64` user-metadata count expected by upstream `vortex-data/vortex#12791`.
+/// authenticated data: whether the dtype and statistics segments are present, followed by a zero
+/// `u64` user-metadata count (since postscript user metadata is not supported in this release).
 ///
 /// The postscript itself is not authenticated, so without this an attacker could drop these
 /// entries unnoticed.

@@ -270,32 +270,50 @@ impl Footer {
     }
 }
 
-// The encrypted root validates its own spec and child. Check all descendant references
-// without loading plugins or decoding metadata for unprojected fields.
+// The encrypted root validates its own spec and data child (child 0); any trailing children on
+// `vortex.encrypted` are ignored for forward compatibility. Check all descendant references of the
+// data child without loading plugins or decoding metadata for unprojected fields.
 fn validate_encrypted_descendants(
     root: fbl::Layout<'_>,
     layouts: &ReadContext,
     segment_count: usize,
 ) -> VortexResult<()> {
     let encrypted = EncryptedLayoutEncoding.id();
+    let validate_node = |node: &fbl::Layout<'_>| -> VortexResult<()> {
+        let id = layouts
+            .resolve(node.encoding())
+            .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", node.encoding()))?;
+        if id == encrypted {
+            vortex_bail!("Nested encrypted layouts are unsupported");
+        }
+        for segment in node.segments().unwrap_or_default() {
+            if segment as usize >= segment_count {
+                vortex_bail!("Layout references an unknown segment {segment}");
+            }
+        }
+        Ok(())
+    };
+
+    let Some(data_child) = root
+        .children()
+        .and_then(|children| (!children.is_empty()).then(|| children.get(0)))
+    else {
+        return Ok(());
+    };
+    validate_node(&data_child)?;
+
     // Keep one iterator per depth, even for very wide schemas.
-    let mut stack = vec![root.children().unwrap_or_default().iter()];
+    let mut stack: Vec<_> = data_child
+        .children()
+        .into_iter()
+        .map(|c| c.iter())
+        .collect();
     while let Some(children) = stack.last_mut() {
         let Some(child) = children.next() else {
             stack.pop();
             continue;
         };
-        let id = layouts
-            .resolve(child.encoding())
-            .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", child.encoding()))?;
-        if id == encrypted {
-            vortex_bail!("Nested encrypted layouts are unsupported");
-        }
-        for segment in child.segments().unwrap_or_default() {
-            if segment as usize >= segment_count {
-                vortex_bail!("Layout references an unknown segment {segment}");
-            }
-        }
+        validate_node(&child)?;
         if let Some(children) = child.children() {
             stack.push(children.iter());
         }
@@ -343,6 +361,7 @@ mod tests {
     use vortex_layout::LayoutContext;
     use vortex_layout::LayoutEncodingRef;
     use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::layouts::flat::FlatLayoutEncoding;
     use vortex_layout::layouts::struct_::StructLayout;
     use vortex_layout::segments::SegmentId;
     use vortex_layout::segments::TestSegments;
@@ -416,6 +435,74 @@ mod tests {
         assert!(invalid.to_string().contains("unknown segment"), "{invalid}");
         let nested = encrypted_field_footer(0, true).unwrap_err();
         assert!(nested.to_string().contains("Nested encrypted"), "{nested}");
+    }
+
+    #[test]
+    fn encrypted_footer_ignores_trailing_root_children() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<LayoutSession>();
+        session
+            .layouts()
+            .register(LayoutEncodingRef::new_ref(EncryptedLayoutEncoding.as_ref()));
+        session
+            .layouts()
+            .register(LayoutEncodingRef::new_ref(FlatLayoutEncoding.as_ref()));
+        let cipher = KeyConfig::new(EncryptionKey::from([7; 32]), b"key".as_slice())
+            .file_cipher(EncryptionAlgorithm::AesGcm, None)?;
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let data_segs = fbb.create_vector(&[0u32]);
+        let data_child = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 1,
+                row_count: 4,
+                metadata: None,
+                segments: Some(data_segs),
+                children: None,
+            },
+        );
+        // Trailing child with an out-of-table encoding index and out-of-range segment must be
+        // ignored on `vortex.encrypted` for forward compatibility.
+        let trailing_segs = fbb.create_vector(&[99u32]);
+        let trailing_child = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: u16::MAX,
+                row_count: 0,
+                metadata: None,
+                segments: Some(trailing_segs),
+                children: None,
+            },
+        );
+        let root_children = fbb.create_vector(&[data_child, trailing_child]);
+        let root = fbl::Layout::create(
+            &mut fbb,
+            &fbl::LayoutArgs {
+                encoding: 0,
+                row_count: 4,
+                metadata: None,
+                segments: None,
+                children: Some(root_children),
+            },
+        );
+        fbb.finish_minimal(root);
+        let layout_bytes = FlatBuffer::copy_from(fbb.finished_data());
+
+        let footer_bytes = FooterFlatBufferWriter {
+            ctx: ReadContext::new([]),
+            layout_ctx: ReadContext::new(vec![
+                LayoutEncodingId::new("vortex.encrypted"),
+                LayoutEncodingId::new("vortex.flat"),
+            ]),
+            segment_specs: Arc::from([segment(4, 32)]),
+            encryption_specs: Arc::from([cipher.spec().clone()]),
+        }
+        .write_flatbuffer_bytes()?;
+
+        let footer = Footer::from_flatbuffer(&footer_bytes, layout_bytes, dtype, None, &session)?;
+        assert_eq!(footer.row_count(), 4);
+        Ok(())
     }
 
     #[test]

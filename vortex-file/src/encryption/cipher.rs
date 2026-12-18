@@ -269,11 +269,13 @@ impl SegmentCipher {
         trailer.copy_from_slice(&encrypted[len..]);
 
         let mut plaintext = match encrypted.try_into_mut() {
-            Ok(buffer) if buffer.alignment().is_aligned_to(alignment) => buffer,
-            Ok(buffer) => ByteBufferMut::copy_from_aligned(buffer, alignment),
-            Err(buffer) => ByteBufferMut::copy_from_aligned(buffer, alignment),
+            Ok(mut buffer) if buffer.alignment().is_aligned_to(alignment) => {
+                buffer.truncate(len);
+                buffer
+            }
+            Ok(buffer) => ByteBufferMut::copy_from_aligned(&buffer[..len], alignment),
+            Err(buffer) => ByteBufferMut::copy_from_aligned(&buffer[..len], alignment),
         };
-        plaintext.truncate(len);
         self.aead
             .open(&self.aad(role), plaintext.as_mut_slice(), &trailer)
             .map_err(|()| {
@@ -319,6 +321,19 @@ mod tests {
             assert_eq!(encrypted.len(), 11 + cipher.overhead());
             assert_ne!(&encrypted[..11], b"hello world");
 
+            // 1. Shared buffer (`clone` forces the shared non-in-place copy arm).
+            let shared_dec = cipher.decrypt(role, encrypted.clone(), alignment)?;
+            assert_eq!(shared_dec.as_slice(), b"hello world");
+            assert!(shared_dec.alignment().is_aligned_to(alignment));
+
+            // 2. Uniquely owned but insufficiently aligned buffer (forces aligned copy arm).
+            let unaligned =
+                ByteBufferMut::copy_from_aligned(encrypted.as_slice(), Alignment::none()).freeze();
+            let realigned_dec = cipher.decrypt(role, unaligned, Alignment::new(128))?;
+            assert_eq!(realigned_dec.as_slice(), b"hello world");
+            assert!(realigned_dec.alignment().is_aligned_to(Alignment::new(128)));
+
+            // 3. Uniquely owned and aligned buffer (in-place decryption arm).
             let decrypted = cipher.decrypt(role, encrypted, alignment)?;
             assert_eq!(decrypted.as_slice(), b"hello world");
             assert!(decrypted.alignment().is_aligned_to(alignment));

@@ -15,12 +15,11 @@ use super::EncryptionSpec;
 use super::FileDecryption;
 use super::SegmentCipher;
 
-/// The outcome of resolving a spec's cipher. Errors are shared, so that every segment of a spec
-/// whose key is unavailable reports the same error without retrying the retriever.
+/// The cached outcome of resolving an [`EncryptionSpec`]'s cipher during file opening.
 type Resolution = Result<Option<Arc<SegmentCipher>>, Arc<VortexError>>;
 
-/// Resolves the cipher of each [`EncryptionSpec`] of one file at most once, when it is first
-/// needed, and shares it between the footer deserializer and the file's segment source.
+/// Resolves the file's [`EncryptionSpec`] cipher at most once during opening and shares the
+/// resolved [`SegmentCipher`] between footer deserialization and data-segment construction.
 pub(crate) struct CipherResolver {
     decryption: Option<FileDecryption>,
     resolutions: Mutex<HashMap<EncryptionSpec, Shared<BoxFuture<'static, Resolution>>>>,

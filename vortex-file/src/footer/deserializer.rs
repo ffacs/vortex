@@ -95,18 +95,17 @@ impl FooterDeserializer {
         self.with_resolver(CipherResolver::new(decryption))
     }
 
-    /// Resolve keys through `resolver`, which the file's segment source shares, so that each key
-    /// is retrieved once per opened file.
+    /// Resolve the file's encryption key through `resolver` so it is retrieved at most once per
+    /// opened file and reused for data segments.
     pub(crate) fn with_resolver(mut self, resolver: Arc<CipherResolver>) -> Self {
         self.resolver = resolver;
         self
     }
 
-    /// Retrieve the keys of the footer segments, when asked for with
-    /// [`DeserializeStep::NeedKeys`].
+    /// Retrieve the footer encryption key when requested by [`DeserializeStep::NeedKeys`].
     ///
-    /// Failures are reported by the next call to [`deserialize`](Self::deserialize), and only for
-    /// keys the footer cannot be read without.
+    /// Any retrieval error is cached and reported by the next call to
+    /// [`deserialize`](Self::deserialize).
     pub async fn resolve_keys(&mut self) {
         if let Some(postscript) = &self.postscript {
             // All protected segments use the same key. Failures are cached by the resolver.
@@ -678,7 +677,7 @@ mod tests {
     #[case::offset_before_read_start(100, 99, 4, "smaller than file read offset")]
     #[case::end_past_buffer(100, 105, 6, "out of bounds")]
     #[case::offset_past_buffer(100, 120, 1, "out of bounds")]
-    #[case::end_overflows_usize(0, u64::MAX, u32::MAX, "out of bounds")]
+    #[case::end_overflows_usize(0, usize::MAX as u64, u32::MAX, "out of bounds")]
     fn out_of_bounds_segment_slice(
         #[case] read_offset: u64,
         #[case] segment_offset: u64,
@@ -703,24 +702,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::length_past_eof(segment(0, u32::MAX))]
-    #[case::offset_overflow(segment(u64::MAX, u32::MAX))]
-    fn deserialize_rejects_out_of_bounds_footer_segment(
-        #[case] footer_segment: PostscriptSegment,
+    #[case::length_past_eof(None, Some(u32::MAX))]
+    #[case::offset_overflow(Some(u64::MAX), Some(u32::MAX))]
+    #[tokio::test]
+    async fn deserialize_rejects_out_of_bounds_footer_segment(
+        #[case] bad_offset: Option<u64>,
+        #[case] bad_length: Option<u32>,
     ) -> VortexResult<()> {
-        let postscript = Postscript {
-            dtype: None,
-            layout: segment(0, 1),
-            statistics: None,
-            footer: footer_segment,
-        };
-        let buffer = eof_buffer(&postscript)?;
-        let file_size = buffer.len() as u64;
+        let valid_bytes = encrypted_tail()?;
+        let mut control = encrypted_reader(valid_bytes.clone());
+        assert!(matches!(control.deserialize()?, DeserializeStep::NeedKeys));
+        control.resolve_keys().await;
+        assert!(matches!(control.deserialize()?, DeserializeStep::Done(_)));
 
-        let mut deserializer = FooterDeserializer::new(buffer, VortexSession::empty())
-            .with_dtype(DType::Primitive(PType::I32, Nullability::NonNullable))
-            .with_size(file_size);
-        let err = deserializer.deserialize().unwrap_err();
+        // Corrupt only the `footer` segment on an otherwise valid tail so `dtype`, `layout`, and
+        // `statistics` remain completely in bounds.
+        let (mut ps, tail_len) =
+            encrypted_reader(valid_bytes.clone()).parse_postscript(&valid_bytes)?;
+        if let Some(offset) = bad_offset {
+            ps.footer.offset = offset;
+        }
+        if let Some(length) = bad_length {
+            ps.footer.length = length;
+        }
+        let mut malformed = valid_bytes;
+        malformed.truncate(malformed.len() - usize::try_from(tail_len)?);
+        malformed.extend_from_slice(&eof_buffer(&ps)?);
+
+        let err = encrypted_reader(malformed).deserialize().unwrap_err();
         assert!(err.to_string().contains("out of bounds"), "{err}");
         Ok(())
     }
@@ -757,8 +766,7 @@ pub enum DeserializeStep {
     },
     /// The total file size is required before offsets can be resolved.
     NeedFileSize,
-    /// The keys of encrypted footer segments must be retrieved, with
-    /// [`FooterDeserializer::resolve_keys`].
+    /// The footer encryption key must be retrieved with [`FooterDeserializer::resolve_keys`].
     NeedKeys,
     /// Footer deserialization is complete.
     Done(Footer),

@@ -29,6 +29,7 @@ use crate::Footer;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
+use crate::footer::postscript::Postscript;
 
 fn session() -> VortexSession {
     let session = vortex_array::array_session()
@@ -76,12 +77,32 @@ async fn assert_reads_all(file: &VortexFile, expected: &ArrayRef) -> VortexResul
     Ok(())
 }
 
+fn read_postscript(bytes: &[u8]) -> VortexResult<Postscript> {
+    use flatbuffers::root;
+    use vortex_flatbuffers::ReadFlatBuffer;
+
+    let ps_len = u16::from_le_bytes([bytes[bytes.len() - 6], bytes[bytes.len() - 5]]) as usize;
+    let ps_start = bytes.len() - crate::EOF_SIZE - ps_len;
+    let fb = root::<vortex_flatbuffers::footer::Postscript>(&bytes[ps_start..ps_start + ps_len])?;
+    Postscript::read_flatbuffer(&fb)
+}
+
 #[tokio::test]
 async fn encrypted_open_authenticates_keys_prefix_and_footer_before_use() -> VortexResult<()> {
+    use vortex_array::expr::stats::Stat;
+
     let session = session();
     let prefix = b"tenant/file-1".as_slice();
-    let (array, bytes, footer) =
-        write_i32(&session, 256, Some(encryption().with_aad_prefix(prefix))).await?;
+    let array = PrimitiveArray::from_iter(0..256).into_array();
+    let mut out = ByteBufferMut::empty();
+    let summary = session
+        .write_options()
+        .with_file_statistics(vec![Stat::Min, Stat::Max])
+        .with_encryption(encryption().with_aad_prefix(prefix))
+        .write(&mut out, array.to_array_stream())
+        .await?;
+    let bytes = out.freeze();
+    let footer = summary.footer().clone();
     let open = |keys: FileDecryption| {
         session
             .open_options()
@@ -96,7 +117,7 @@ async fn encrypted_open_authenticates_keys_prefix_and_footer_before_use() -> Vor
     assert!(open(wrong.with_aad_prefix(prefix)).is_err());
 
     let keys = decryption().with_aad_prefix(prefix);
-    let good = open(keys.clone())?;
+    let _good = open(keys.clone())?;
     assert!(
         session
             .open_options()
@@ -118,19 +139,63 @@ async fn encrypted_open_authenticates_keys_prefix_and_footer_before_use() -> Vor
         .with_decryption(keys.clone())
         .open_buffer(bytes.clone())?;
     assert_reads_all(&from_cached_footer, &array).await?;
-    assert!(footer.into_serializer().serialize().is_err());
 
-    let tail = good
-        .footer()
-        .segments_end()
-        .ok_or_else(|| vortex_err!("No footer"))?;
-    assert!(
-        session
+    // Standalone encrypted footer serialization, deserialization, and scan roundtrip.
+    assert!(footer.clone().into_serializer().serialize().is_err());
+    let standalone_buffers = footer
+        .into_serializer()
+        .with_encryption(&encryption().with_aad_prefix(prefix))?
+        .serialize()?;
+    let mut standalone = ByteBufferMut::empty();
+    for buf in standalone_buffers {
+        standalone.extend_from_slice(&buf);
+    }
+    let standalone = standalone.freeze();
+    let mut des = Footer::deserializer(standalone.clone(), session.clone())
+        .with_size(standalone.len() as u64)
+        .with_decryption(keys.clone());
+    assert!(matches!(
+        des.deserialize()?,
+        crate::DeserializeStep::NeedKeys
+    ));
+    des.resolve_keys().await;
+    let crate::DeserializeStep::Done(reloaded_footer) = des.deserialize()? else {
+        vortex_error::vortex_bail!("Expected deserialized standalone encrypted footer");
+    };
+    let from_standalone = session
+        .open_options()
+        .with_footer(reloaded_footer)
+        .with_decryption(keys.clone())
+        .open_buffer(bytes.clone())?;
+    assert_reads_all(&from_standalone, &array).await?;
+
+    // Verify independent GCM authentication of every present metadata segment (`dtype`, `layout`,
+    // `statistics`, and `footer`), asserting the exact decryption failure rather than any generic
+    // FlatBuffer parse error.
+    let ps = read_postscript(&bytes)?;
+    let segments = [
+        (
+            ps.dtype.as_ref().expect("embedded dtype"),
+            "Failed to decrypt DType segment",
+        ),
+        (&ps.layout, "Failed to decrypt Layout segment"),
+        (
+            ps.statistics.as_ref().expect("embedded statistics"),
+            "Failed to decrypt Statistics segment",
+        ),
+        (&ps.footer, "Failed to decrypt Footer segment"),
+    ];
+    for (seg, expected_err) in segments {
+        let err = match session
             .open_options()
-            .with_decryption(keys)
-            .open_buffer(flip(&bytes, tail)?)
-            .is_err()
-    );
+            .with_decryption(keys.clone())
+            .open_buffer(flip(&bytes, seg.offset)?)
+        {
+            Ok(_) => vortex_error::vortex_bail!("Expected `{expected_err}` on tampered segment"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected_err), "{err}");
+    }
 
     let count = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&count);
@@ -317,64 +382,130 @@ async fn shared_cache_can_switch_between_ciphertext_and_plaintext_modes(
 #[tokio::test]
 async fn cached_footer_open_buffer_avoids_nested_block_on_and_async_retriever_suspends()
 -> VortexResult<()> {
-    struct YieldingRetriever(EncryptionKey);
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Context;
+    use std::task::Poll;
+
+    struct SelfWakingYieldRetriever(EncryptionKey);
+
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
 
     #[async_trait]
-    impl KeyRetriever for YieldingRetriever {
+    impl KeyRetriever for SelfWakingYieldRetriever {
         async fn retrieve_key(&self, _key_metadata: &[u8]) -> VortexResult<EncryptionKey> {
-            tokio::task::yield_now().await;
+            YieldOnce(false).await;
             Ok(self.0.clone())
         }
     }
 
     let session = session();
-    let (_, plain_bytes, plain_footer) = write_i32(&session, 32, None).await?;
+    let (plain_arr, plain_bytes, plain_footer) = write_i32(&session, 32, None).await?;
     let (array, enc_bytes, enc_footer) = write_i32(&session, 32, Some(encryption())).await?;
 
-    // `futures::executor::block_on` panics on nested `LocalPool` entry; cached footers with
-    // plaintext or static keys must resolve on the first poll without entering `block_on`.
+    let yielding = FileDecryption::new(Arc::new(SelfWakingYieldRetriever(EncryptionKey::from(
+        [42; 32],
+    ))));
+
+    // 1. Outside a `futures` executor, synchronous `open_buffer` blocks and resolves a
+    //    runtime-independent yielding retriever cleanly.
+    let blocked_sync = session
+        .open_options()
+        .with_decryption(yielding.clone())
+        .open_buffer(enc_bytes.clone())?;
+    assert_reads_all(&blocked_sync, &array).await?;
+
+    // 2. Inside `futures::executor::block_on`, cached footers with plaintext or static keys
+    //    succeed on the first poll, while a yielding retriever returns an actionable `Err`
+    //    rather than panicking on nested `LocalPool` entry.
     futures::executor::block_on(async {
         let plain = session
             .open_options()
-            .with_footer(plain_footer)
-            .open_buffer(plain_bytes)?;
+            .with_footer(plain_footer.clone())
+            .open_buffer(plain_bytes.clone())?;
         assert_eq!(plain.row_count(), 32);
 
         let enc = session
             .open_options()
-            .with_footer(enc_footer)
+            .with_footer(enc_footer.clone())
             .with_decryption(decryption())
             .open_buffer(enc_bytes.clone())?;
         assert_eq!(enc.row_count(), 32);
+
+        let err = match session
+            .open_options()
+            .with_decryption(yielding.clone())
+            .open_buffer(enc_bytes.clone())
+        {
+            Ok(_) => vortex_error::vortex_bail!("Expected nested executor guard error"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("open_buffer_async"), "{err}");
         VortexResult::Ok(())
     })?;
 
-    let yielding = FileDecryption::new(Arc::new(YieldingRetriever(EncryptionKey::from([42; 32]))));
+    // 3. `open_buffer_async` awaits the yielding retriever without blocking.
     let async_file = session
         .open_options()
         .with_decryption(yielding)
-        .open_buffer_async(enc_bytes)
+        .open_buffer_async(enc_bytes.clone())
         .await?;
-    assert_reads_all(&async_file, &array).await
+    assert_reads_all(&async_file, &array).await?;
+
+    // 4. `with_file_size` allows reading a Vortex file stored in a prefix of a larger buffer
+    //    (both plaintext and encrypted, sync and async) and rejects sizes past `buffer.len()`.
+    for (expected, raw, footer, dec) in [
+        (&plain_arr, &plain_bytes, plain_footer, None),
+        (&array, &enc_bytes, enc_footer, Some(decryption())),
+    ] {
+        let logical_size = raw.len() as u64;
+        let mut padded = ByteBufferMut::with_capacity(raw.len() + 64);
+        padded.extend_from_slice(raw);
+        padded.extend_from_slice(&[0xAB; 64]);
+        let padded = padded.freeze();
+
+        let opts_with_size = |size: u64| {
+            let mut o = session.open_options().with_file_size(size);
+            if let Some(d) = dec.clone() {
+                o = o.with_decryption(d);
+            }
+            o
+        };
+        let sync_padded = opts_with_size(logical_size).open_buffer(padded.clone())?;
+        assert_reads_all(&sync_padded, expected).await?;
+        let async_padded = opts_with_size(logical_size)
+            .open_buffer_async(padded.clone())
+            .await?;
+        assert_reads_all(&async_padded, expected).await?;
+
+        let err = match opts_with_size(padded.len() as u64 + 1)
+            .with_footer(footer)
+            .open_buffer(padded)
+        {
+            Ok(_) => vortex_error::vortex_bail!("Expected oversized file_size error"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("exceeds buffer length"), "{err}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn optional_statistics_drop_unreadable_payload_after_auth_but_reject_tampering()
 -> VortexResult<()> {
-    use flatbuffers::root;
     use vortex_array::expr::stats::Stat;
-    use vortex_flatbuffers::ReadFlatBuffer;
-
-    use crate::EOF_SIZE;
-    use crate::footer::postscript::Postscript;
-
-    fn read_postscript(bytes: &[u8]) -> VortexResult<Postscript> {
-        let ps_len = u16::from_le_bytes([bytes[bytes.len() - 6], bytes[bytes.len() - 5]]) as usize;
-        let ps_start = bytes.len() - EOF_SIZE - ps_len;
-        let fb =
-            root::<vortex_flatbuffers::footer::Postscript>(&bytes[ps_start..ps_start + ps_len])?;
-        Postscript::read_flatbuffer(&fb)
-    }
 
     let session = session();
     let array = PrimitiveArray::from_iter(0i32..64).into_array();

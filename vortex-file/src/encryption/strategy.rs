@@ -119,9 +119,9 @@ mod tests {
 
     #[test]
     fn reserves_invocations_for_footer() -> VortexResult<()> {
-        let limit = u32::try_from(MAX_ENCRYPTED_SEGMENTS)?;
-        validate_segment_id(SegmentId::from(limit - 1))?;
-        assert!(validate_segment_id(SegmentId::from(limit)).is_err());
+        assert_eq!(MAX_ENCRYPTED_SEGMENTS, u64::from(u32::MAX - 3));
+        validate_segment_id(SegmentId::from(u32::MAX - 4))?;
+        assert!(validate_segment_id(SegmentId::from(u32::MAX - 3)).is_err());
         Ok(())
     }
 }

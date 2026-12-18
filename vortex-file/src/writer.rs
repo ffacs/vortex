@@ -625,8 +625,11 @@ mod tests {
         assert_eq!(footer.layout().encoding_id().as_ref(), ENCRYPTED_LAYOUT_ID);
         assert_eq!(footer.segment_map().len(), 2);
         let cipher = encryption.cipher_for_spec(&footer.encryption_specs()[0])?;
+        let mut nonces = Vec::with_capacity(2);
         for (idx, segment) in footer.segment_map().iter().enumerate() {
             let bytes = stored(&file, segment)?;
+            let nonce_start = bytes.len() - NONCE_TAG_LEN;
+            nonces.push(bytes[nonce_start..nonce_start + 12].to_vec());
             let id = u32::try_from(idx)?;
             assert!(
                 cipher
@@ -638,6 +641,10 @@ mod tests {
             let expected = if idx == 0 { [10, 11, 12] } else { [20, 21, 22] };
             assert_eq!(&clear[..3], &expected);
         }
+        assert_ne!(
+            nonces[0], nonces[1],
+            "each sealed segment must use a fresh random nonce"
+        );
         Ok(())
     }
 

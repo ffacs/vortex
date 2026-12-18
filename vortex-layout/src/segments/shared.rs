@@ -18,6 +18,7 @@ use crate::segments::RangeReadCapability;
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
+use crate::segments::source::slice_segment_future;
 
 /// A [`SegmentSource`] that allows multiple requesters to await the same underlying segment
 /// request.
@@ -44,6 +45,9 @@ impl<S: SegmentSource> SegmentSource for SharedSegmentSource<S> {
     }
 
     fn request_range(&self, id: SegmentId, range: std::ops::Range<usize>) -> SegmentFuture {
+        if self.range_read_capability(id) == RangeReadCapability::FullOnly {
+            return slice_segment_future(self.request(id), id, range);
+        }
         self.inner.request_range(id, range)
     }
 
@@ -155,5 +159,122 @@ mod tests {
 
         // Should have made 2 requests since the first was dropped before completion
         assert_eq!(source.request_count.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn test_shared_source_deduplicates_full_only_range_requests() {
+        #[derive(Clone)]
+        struct FullOnlyCountingSource {
+            buffer: Option<ByteBuffer>,
+            full_requests: Arc<AtomicUsize>,
+            range_requests: Arc<AtomicUsize>,
+            capability: RangeReadCapability,
+        }
+
+        impl SegmentSource for FullOnlyCountingSource {
+            fn range_read_capability(&self, _id: SegmentId) -> RangeReadCapability {
+                self.capability
+            }
+
+            fn request(&self, _id: SegmentId) -> SegmentFuture {
+                self.full_requests.fetch_add(1, Ordering::SeqCst);
+                let buffer = self.buffer.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    let buf = buffer.ok_or_else(|| vortex_error::vortex_err!("auth failed"))?;
+                    Ok(BufferHandle::new_host(buf))
+                }
+                .boxed()
+            }
+
+            fn request_range(&self, id: SegmentId, range: std::ops::Range<usize>) -> SegmentFuture {
+                self.range_requests.fetch_add(1, Ordering::SeqCst);
+                slice_segment_future(self.request(id), id, range)
+            }
+        }
+
+        let aligned = ByteBuffer::copy_from_aligned(
+            [10u8, 11, 12, 13, 14, 15, 16, 17],
+            vortex_buffer::Alignment::new(8),
+        );
+        let full_requests = Arc::new(AtomicUsize::new(0));
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let shared = SharedSegmentSource::new(FullOnlyCountingSource {
+            buffer: Some(aligned.clone()),
+            full_requests: Arc::clone(&full_requests),
+            range_requests: Arc::clone(&range_requests),
+            capability: RangeReadCapability::FullOnly,
+        });
+
+        let id = SegmentId::from(0);
+        // Unaligned start offset (1..4) + second range (3..7) + full request share 1 underlying read.
+        let r1 = shared.request_range(id, 1..4);
+        let r2 = shared.request_range(id, 3..7);
+        let full = shared.request(id);
+        let (b1, b2, b_full) = futures::join!(r1, r2, full);
+        assert_eq!(b1.unwrap().unwrap_host().as_slice(), &[11, 12, 13]);
+        assert_eq!(b2.unwrap().unwrap_host().as_slice(), &[13, 14, 15, 16]);
+        assert_eq!(b_full.unwrap().unwrap_host(), aligned);
+        assert_eq!(full_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(range_requests.load(Ordering::SeqCst), 0);
+
+        // Dropping one of two pending range waiters keeps the remaining waiter's shared read alive.
+        let r_drop = shared.request_range(id, 0..3);
+        let r_keep = shared.request_range(id, 2..6);
+        drop(r_drop);
+        assert_eq!(
+            r_keep.await.unwrap().unwrap_host().as_slice(),
+            &[12, 13, 14, 15]
+        );
+        assert_eq!(full_requests.load(Ordering::SeqCst), 2);
+
+        // Dropping all pending range waiters cancels the in-flight entry so a later range read
+        // registers a fresh underlying request.
+        {
+            let _cancelled_a = shared.request_range(id, 0..2);
+            let _cancelled_b = shared.request_range(id, 4..8);
+        }
+        assert_eq!(full_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            shared
+                .request_range(id, 4..8)
+                .await
+                .unwrap()
+                .unwrap_host()
+                .as_slice(),
+            &[14, 15, 16, 17]
+        );
+        assert_eq!(full_requests.load(Ordering::SeqCst), 4);
+
+        // Out-of-bounds range errors cleanly.
+        assert!(shared.request_range(id, 5..9).await.is_err());
+
+        // Underlying authentication/read failure propagates to range callers.
+        let failing = SharedSegmentSource::new(FullOnlyCountingSource {
+            buffer: None,
+            full_requests: Arc::default(),
+            range_requests: Arc::default(),
+            capability: RangeReadCapability::FullOnly,
+        });
+        assert!(failing.request_range(id, 0..2).await.is_err());
+
+        // Plain sources preserve direct inner `request_range` delegation.
+        let plain_ranges = Arc::new(AtomicUsize::new(0));
+        let plain = SharedSegmentSource::new(FullOnlyCountingSource {
+            buffer: Some(aligned),
+            full_requests: Arc::default(),
+            range_requests: Arc::clone(&plain_ranges),
+            capability: RangeReadCapability::Plain,
+        });
+        assert_eq!(
+            plain
+                .request_range(id, 2..5)
+                .await
+                .unwrap()
+                .unwrap_host()
+                .as_slice(),
+            &[12, 13, 14]
+        );
+        assert_eq!(plain_ranges.load(Ordering::SeqCst), 1);
     }
 }
