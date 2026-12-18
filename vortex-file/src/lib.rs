@@ -91,6 +91,7 @@
 //!
 
 mod counting;
+pub mod encryption;
 mod file;
 mod footer;
 pub mod multi;
@@ -115,6 +116,8 @@ use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::session::ArraySessionExt;
 use vortex_bytebool::ByteBool;
 use vortex_fsst::FSST;
+use vortex_layout::LayoutEncodingRef;
+use vortex_layout::session::LayoutSession;
 #[cfg(feature = "unstable_encodings")]
 use vortex_onpair::OnPair;
 use vortex_pco::Pco;
@@ -175,6 +178,12 @@ pub fn register_default_encodings(session: &VortexSession) {
         if use_experimental_patches() {
             arrays.register(Patched);
         }
+    }
+
+    if let Some(layouts) = session.get_opt::<LayoutSession>() {
+        layouts.register(LayoutEncodingRef::new_ref(
+            encryption::EncryptedLayoutEncoding.as_ref(),
+        ));
     }
 
     // Eventually all encodings crates should expose an initialize function. For now it's only

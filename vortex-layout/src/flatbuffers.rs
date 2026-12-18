@@ -62,7 +62,31 @@ pub fn layout_from_flatbuffer_with_options(
     layouts: &LayoutRegistry,
     allow_unknown: bool,
 ) -> VortexResult<LayoutRef> {
+    layout_from_flatbuffer_with_validation(
+        flatbuffer,
+        dtype,
+        layout_ctx,
+        ctx,
+        layouts,
+        allow_unknown,
+        |_| Ok(()),
+    )
+}
+
+/// Run file-level checks on the verified layout table before building the lazy layout tree.
+/// This shares the layout verifier and its configured limits with the ordinary read path.
+#[doc(hidden)]
+pub fn layout_from_flatbuffer_with_validation(
+    flatbuffer: FlatBuffer,
+    dtype: &DType,
+    layout_ctx: &ReadContext,
+    ctx: &ReadContext,
+    layouts: &LayoutRegistry,
+    allow_unknown: bool,
+    validate: impl FnOnce(layout::Layout<'_>) -> VortexResult<()>,
+) -> VortexResult<LayoutRef> {
     let fb_layout = root_with_opts::<layout::Layout>(&LAYOUT_VERIFIER, &flatbuffer)?;
+    validate(fb_layout)?;
     let encoding_id = layout_ctx
         .resolve(fb_layout.encoding())
         .ok_or_else(|| vortex_err!("Invalid encoding ID: {}", fb_layout.encoding()))?;

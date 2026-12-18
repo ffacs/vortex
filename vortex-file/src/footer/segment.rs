@@ -5,6 +5,8 @@ use std::ops::Range;
 
 use vortex_buffer::Alignment;
 use vortex_error::VortexError;
+use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_flatbuffers::footer as fb;
 
 /// The location of a segment within a Vortex file.
@@ -36,14 +38,25 @@ impl From<&SegmentSpec> for fb::SegmentSpec {
     }
 }
 
+// Alignment::from_exponent panics on a shift outside the supported u16 range.
+pub(super) fn checked_alignment(exponent: u8) -> VortexResult<Alignment> {
+    if u32::from(exponent) >= u16::BITS {
+        vortex_bail!("Unsupported segment alignment exponent {exponent}");
+    }
+    Ok(Alignment::from_exponent(exponent))
+}
+
 impl TryFrom<&fb::SegmentSpec> for SegmentSpec {
     type Error = VortexError;
 
     fn try_from(value: &fb::SegmentSpec) -> Result<Self, Self::Error> {
+        if value._encryption() != 0 {
+            vortex_bail!("Reserved segment encryption field must be zero");
+        }
         Ok(Self {
             offset: value.offset(),
             length: value.length(),
-            alignment: Alignment::from_exponent(value.alignment_exponent()),
+            alignment: checked_alignment(value.alignment_exponent())?,
         })
     }
 }

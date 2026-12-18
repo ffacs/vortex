@@ -25,18 +25,24 @@ use vortex_array::expr::Expression;
 use vortex_array::expr::pruning::checked_pruning_expr;
 use vortex_array::scalar_fn::internal::row_count::substitute_row_count;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_layout::LayoutReader;
+use vortex_layout::LayoutReaderContext;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentSource;
 use vortex_scan::DataSourceRef;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FileStatistics;
+use crate::encryption::CipherResolver;
+use crate::encryption::encrypted_reader_context;
 use crate::footer::Footer;
 use crate::pruning::extract_relevant_file_stats_as_struct_row;
+use crate::segments::decrypt::decrypting_segment_source;
 use crate::v2::FileStatsLayoutReader;
 
 /// Represents a Vortex file, providing access to its metadata and content.
@@ -52,29 +58,10 @@ pub struct VortexFile {
     segment_source: Arc<dyn SegmentSource>,
     /// The Vortex session used to open this file.
     session: VortexSession,
-    /// None id LayoutReader caching is turned off
+    /// Reader context carrying encryption authorization for opened encrypted files.
+    reader_context: LayoutReaderContext,
+    /// None if LayoutReader caching is turned off
     layout_reader_cache: Option<OnceLock<Arc<dyn LayoutReader>>>,
-}
-
-fn layout_reader(
-    segment_source: Arc<dyn SegmentSource>,
-    footer: &Footer,
-    session: &VortexSession,
-) -> VortexResult<Arc<dyn LayoutReader>> {
-    let root_reader = footer
-        .layout()
-        // TODO(ngates): we may want to allow the user pass in a name here?
-        .new_reader("".into(), segment_source, session, &Default::default())?;
-
-    Ok(if let Some(stats) = footer.statistics().cloned() {
-        Arc::new(FileStatsLayoutReader::new(
-            root_reader,
-            stats,
-            session.clone(),
-        ))
-    } else {
-        root_reader
-    })
 }
 
 impl VortexFile {
@@ -88,17 +75,55 @@ impl VortexFile {
             footer,
             segment_source,
             session,
+            reader_context: LayoutReaderContext::default(),
             layout_reader_cache: None,
         }
+    }
+
+    pub(crate) async fn from_open(
+        footer: Footer,
+        source: Arc<dyn SegmentSource>,
+        session: VortexSession,
+        resolver: Arc<CipherResolver>,
+        plaintext_cache: Option<Arc<dyn SegmentCache>>,
+        cache_layout_reader: bool,
+    ) -> VortexResult<Self> {
+        let file = match footer.file_encryption() {
+            None => {
+                if let Some(decryption) = resolver.decryption() {
+                    decryption.check_plaintext_file()?;
+                }
+                Self::new(footer, source, session)
+            }
+            Some(spec) => {
+                let cipher = resolver
+                    .cipher(spec)
+                    .await?
+                    .ok_or_else(|| vortex_err!("Missing file encryption key"))?;
+                let segment_source =
+                    decrypting_segment_source(source, cipher, &footer, plaintext_cache)?;
+                let reader_context = encrypted_reader_context(&segment_source);
+                Self {
+                    footer,
+                    segment_source,
+                    session,
+                    reader_context,
+                    layout_reader_cache: None,
+                }
+            }
+        };
+        Ok(if cache_layout_reader {
+            file.with_caching()
+        } else {
+            file
+        })
     }
 
     /// Enable layout reader caching
     pub fn with_caching(self) -> Self {
         Self {
-            footer: self.footer,
-            segment_source: self.segment_source,
-            session: self.session,
             layout_reader_cache: Some(OnceLock::new()),
+            ..self
         }
     }
 
@@ -137,26 +162,36 @@ impl VortexFile {
         &self.session
     }
 
+    fn build_layout_reader(&self) -> VortexResult<Arc<dyn LayoutReader>> {
+        let root_reader = self.footer.layout().new_reader(
+            "".into(),
+            Arc::clone(&self.segment_source),
+            &self.session,
+            &self.reader_context,
+        )?;
+        Ok(if let Some(stats) = self.footer.statistics().cloned() {
+            Arc::new(FileStatsLayoutReader::new(
+                root_reader,
+                stats,
+                self.session.clone(),
+            ))
+        } else {
+            root_reader
+        })
+    }
+
     /// Create a new layout reader for the file.
     ///
     /// Wraps the root layout in a [`FileStatsLayoutReader`] if file stats are available.
     pub fn layout_reader(&self) -> VortexResult<Arc<dyn LayoutReader>> {
         match &self.layout_reader_cache {
-            None => layout_reader(
-                Arc::clone(&self.segment_source),
-                &self.footer,
-                &self.session,
-            ),
+            None => self.build_layout_reader(),
             Some(reader) => {
                 // get_or_try_init is unstable
                 if let Some(val) = reader.get() {
                     Ok(Arc::clone(val))
                 } else {
-                    let inner = layout_reader(
-                        Arc::clone(&self.segment_source),
-                        &self.footer,
-                        &self.session,
-                    )?;
+                    let inner = self.build_layout_reader()?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val
                     } else {

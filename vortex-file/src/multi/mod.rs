@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
+use session::FooterCacheKey;
 pub use session::MultiFileSession;
 use session::MultiFileSessionExt;
 use tracing::debug;
@@ -25,6 +26,8 @@ use vortex_session::VortexSession;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
+
+type PathOpenOptionsFn = dyn Fn(&str, VortexOpenOptions) -> VortexOpenOptions + Send + Sync;
 
 /// A builder that discovers multiple Vortex files from glob patterns and constructs a
 /// [`MultiLayoutDataSource`] to scan them as a single data source.
@@ -61,7 +64,7 @@ pub struct MultiFileDataSource {
     /// List of (glob, optional filesystem) pairs to resolve.
     /// When the filesystem is None, a local filesystem will be created in build().
     glob_sources: Vec<(String, Option<FileSystemRef>)>,
-    open_options_fn: Arc<dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync>,
+    open_options_fn: Arc<PathOpenOptionsFn>,
 }
 
 impl MultiFileDataSource {
@@ -70,7 +73,7 @@ impl MultiFileDataSource {
         Self {
             session,
             glob_sources: Vec::new(),
-            open_options_fn: Arc::new(|opts| opts),
+            open_options_fn: Arc::new(|_, opts| opts),
         }
     }
 
@@ -99,8 +102,19 @@ impl MultiFileDataSource {
     ///
     /// Use this to configure segment caches, metrics registries, or other per-file options.
     pub fn with_open_options(
-        mut self,
+        self,
         f: impl Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync + 'static,
+    ) -> Self {
+        self.with_open_options_for_path(move |_, opts| f(opts))
+    }
+
+    /// Customize [`VortexOpenOptions`] applied to each resolved file path.
+    ///
+    /// Use this when per-file options depend on which file is being opened, such as per-file
+    /// encryption keys or AAD prefixes.
+    pub fn with_open_options_for_path(
+        mut self,
+        f: impl Fn(&str, VortexOpenOptions) -> VortexOpenOptions + Send + Sync + 'static,
     ) -> Self {
         self.open_options_fn = Arc::new(f);
         self
@@ -203,7 +217,7 @@ async fn open_file(
     fs: &FileSystemRef,
     file: &FileListing,
     session: &VortexSession,
-    open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
+    open_options_fn: &PathOpenOptionsFn,
 ) -> VortexResult<VortexFile> {
     tracing::trace!(path = %file.path, "opening vortex file");
 
@@ -211,30 +225,45 @@ async fn open_file(
     // The URI includes the full path (with any filesystem prefix), making it unique
     // even when different PrefixFileSystem instances strip paths to the same relative name.
     let source = fs.open_read(&file.path).await?;
-    let cache_key = source
+    let cache_path = source
         .uri()
         .map(|u| u.to_string())
         .unwrap_or_else(|| file.path.clone());
 
-    // Build open options. The DashMap Ref from multi_file() must not live across an await,
-    // so we scope the cache lookup in a block.
-    let options = {
-        let mut options = open_options_fn(session.open_options());
-        if let Some(size) = file.size {
-            options = options.with_file_size(size);
-        }
-        if let Some(footer) = session.multi_file().get_footer(&cache_key) {
-            options = options.with_footer(footer);
-        }
-        options
+    let mut options = open_options_fn(&file.path, session.open_options());
+    if let Some(size) = file.size {
+        options = options.with_file_size(size);
+    }
+
+    // Do not override or cache footers when the caller explicitly supplied a footer or external DType.
+    if options.has_external_schema_or_footer() {
+        return options.open(source).await;
+    }
+
+    let cache_key = match options.decryption() {
+        None => FooterCacheKey::plaintext(&cache_path),
+        Some(decryption) => match decryption.static_key() {
+            Some(static_key) => FooterCacheKey::encrypted(
+                &cache_path,
+                static_key.clone(),
+                decryption.aad_prefix.clone(),
+            ),
+            // Dynamic KeyRetrievers may enforce per-request access control or KMS rotation.
+            None => return options.open(source).await,
+        },
     };
+    let is_encrypted_key = options.decryption().is_some();
+
+    if let Some(footer) = session.multi_file().get_cached(&cache_key) {
+        return options.with_footer(footer).open(source).await;
+    }
 
     let vortex_file = options.open(source).await?;
-
-    // Store footer in cache (scoped to avoid holding the Ref across subsequent code).
-    session
-        .multi_file()
-        .put_footer(&cache_key, vortex_file.footer().clone());
+    if is_encrypted_key == vortex_file.footer().file_encryption().is_some() {
+        session
+            .multi_file()
+            .put_cached(cache_key, vortex_file.footer().clone());
+    }
     Ok(vortex_file)
 }
 
@@ -243,7 +272,7 @@ struct VortexFileReaderFactory {
     fs: FileSystemRef,
     file: FileListing,
     session: VortexSession,
-    open_options_fn: Arc<dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync>,
+    open_options_fn: Arc<PathOpenOptionsFn>,
 }
 
 #[async_trait]
@@ -258,5 +287,302 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
         .await?;
 
         Ok(Some(file.layout_reader()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use async_trait::async_trait;
+    use futures::TryStreamExt;
+    use futures::stream;
+    use futures::stream::BoxStream;
+    use rstest::rstest;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_buffer::ByteBuffer;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
+    use vortex_error::vortex_err;
+    use vortex_io::VortexReadAt;
+    use vortex_io::filesystem::FileListing;
+    use vortex_io::filesystem::FileSystem;
+    use vortex_io::session::RuntimeSession;
+    use vortex_layout::session::LayoutSession;
+    use vortex_scan::DataSource;
+    use vortex_scan::ScanRequest;
+    use vortex_session::VortexSession;
+    use vortex_utils::aliases::hash_map::HashMap;
+
+    use super::FooterCacheKey;
+    use super::MultiFileDataSource;
+    use super::MultiFileSession;
+    use super::MultiFileSessionExt;
+    use crate::Footer;
+    use crate::WriteOptionsSessionExt;
+    use crate::encryption::EncryptionKey;
+    use crate::encryption::FileDecryption;
+    use crate::encryption::FileEncryption;
+    use crate::encryption::KeyConfig;
+
+    #[derive(Debug)]
+    struct MapFs(HashMap<String, ByteBuffer>);
+
+    impl MapFs {
+        fn single(path: &str, bytes: ByteBuffer) -> Arc<dyn FileSystem> {
+            Arc::new(Self(HashMap::from_iter([(path.to_string(), bytes)])))
+        }
+    }
+
+    #[async_trait]
+    impl FileSystem for MapFs {
+        fn list(&self, _prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
+            let mut entries: Vec<_> = self
+                .0
+                .iter()
+                .map(|(path, buf)| {
+                    Ok(FileListing {
+                        path: path.clone(),
+                        size: Some(buf.len() as u64),
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| a.as_ref().unwrap().path.cmp(&b.as_ref().unwrap().path));
+            Box::pin(stream::iter(entries))
+        }
+
+        async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
+            Ok(self.0.get(path).map(|buf| FileListing {
+                path: path.to_string(),
+                size: Some(buf.len() as u64),
+            }))
+        }
+
+        async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            let buf = self
+                .0
+                .get(path)
+                .ok_or_else(|| vortex_err!("Missing test file {path}"))?;
+            Ok(Arc::new(buf.clone()))
+        }
+
+        async fn delete(&self, _path: &str) -> VortexResult<()> {
+            vortex_bail!("Read-only test file")
+        }
+    }
+
+    fn test_session() -> VortexSession {
+        let session = vortex_array::array_session()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with::<MultiFileSession>();
+        crate::register_default_encodings(&session);
+        session
+    }
+
+    async fn write_i32_file(
+        session: &VortexSession,
+        range: Range<i32>,
+        encryption: Option<FileEncryption>,
+        exclude_dtype: bool,
+    ) -> VortexResult<(ByteBuffer, Footer)> {
+        let mut opts = session.write_options();
+        if let Some(encryption) = encryption {
+            opts = opts.with_encryption(encryption);
+        }
+        if exclude_dtype {
+            opts = opts.exclude_dtype();
+        }
+        let mut bytes = ByteBufferMut::empty();
+        let arr = PrimitiveArray::from_iter(range).into_array();
+        let summary = opts.write(&mut bytes, arr.to_array_stream()).await?;
+        Ok((bytes.freeze(), summary.footer().clone()))
+    }
+
+    #[rstest]
+    #[case::reopen_encrypted(true)]
+    #[case::cached_plaintext_in_mixed_mode(false)]
+    #[tokio::test]
+    async fn decryption_isolates_the_session_footer_cache(
+        #[case] encrypted: bool,
+    ) -> VortexResult<()> {
+        let session = test_session();
+        let key = EncryptionKey::from([42; 32]);
+        let (enc, decryption) = if encrypted {
+            (
+                Some(FileEncryption::new(KeyConfig::new(
+                    key.clone(),
+                    b"k1".as_slice(),
+                ))),
+                FileDecryption::new(Arc::new(key.clone())),
+            )
+        } else {
+            (
+                None,
+                FileDecryption::new(Arc::new(key.clone())).with_plaintext_files_allowed(),
+            )
+        };
+        let (bytes, _) = write_i32_file(&session, 1..4, enc, false).await?;
+        let path = "test.vortex";
+        let fs = MapFs::single(path, bytes);
+        let source =
+            || MultiFileDataSource::new(session.clone()).with_glob(path, Some(Arc::clone(&fs)));
+
+        if !encrypted {
+            let _plain = source().build().await?;
+        }
+        let cached_plain = session.multi_file().get_footer(path);
+        assert_eq!(cached_plain.is_some(), !encrypted);
+        for _ in 0..2 {
+            let keys = decryption.clone();
+            let _source = source()
+                .with_open_options(move |opts| opts.with_decryption(keys.clone()))
+                .build()
+                .await?;
+        }
+        let encrypted_key = FooterCacheKey::encrypted(path, key, None);
+        assert_eq!(
+            session.multi_file().get_cached(&encrypted_key).is_some(),
+            encrypted
+        );
+        let after = session.multi_file().get_footer(path);
+        match (cached_plain, after) {
+            (None, None) => {}
+            (Some(before), Some(after)) => assert!(Arc::ptr_eq(before.layout(), after.layout())),
+            _ => vortex_bail!("Opening with decryption changed the plaintext footer cache"),
+        }
+        if encrypted {
+            let wrong_key = FileDecryption::new(Arc::new(EncryptionKey::from([99; 32])));
+            assert!(
+                source()
+                    .with_open_options(move |opts| opts.with_decryption(wrong_key.clone()))
+                    .build()
+                    .await
+                    .is_err()
+            );
+            let lookups = Arc::new(AtomicUsize::new(0));
+            for expected in 1..=2 {
+                let hits = Arc::clone(&lookups);
+                let dynamic = FileDecryption::new(Arc::new(move |_: &[u8]| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(EncryptionKey::from([42; 32]))
+                }));
+                let _source = source()
+                    .with_open_options(move |opts| opts.with_decryption(dynamic.clone()))
+                    .build()
+                    .await?;
+                assert_eq!(lookups.load(Ordering::Relaxed), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_path_open_options_bind_each_file_to_its_aad_prefix() -> VortexResult<()> {
+        let session = test_session();
+        let key = EncryptionKey::from([7; 32]);
+        let mut files = HashMap::default();
+        for (path, start) in [("part-a.vortex", 0i32), ("part-b.vortex", 3i32)] {
+            let enc = FileEncryption::new(KeyConfig::new(key.clone(), b"k".as_slice()))
+                .with_aad_prefix(path.as_bytes());
+            let (bytes, _) = write_i32_file(&session, start..start + 3, Some(enc), false).await?;
+            files.insert(path.to_string(), bytes);
+        }
+        let ds = MultiFileDataSource::new(session)
+            .with_glob("*.vortex", Some(Arc::new(MapFs(files))))
+            .with_open_options_for_path(move |path, opts| {
+                let decryption =
+                    FileDecryption::new(Arc::new(key.clone())).with_aad_prefix(path.as_bytes());
+                opts.with_decryption(decryption)
+            })
+            .build()
+            .await?;
+        let chunks: Vec<_> = ds
+            .scan(ScanRequest::default())
+            .await?
+            .partitions()
+            .try_collect()
+            .await?;
+        let mut row_count = 0;
+        for part in chunks {
+            let arrs: Vec<_> = part.execute()?.try_collect().await?;
+            row_count += arrs.iter().map(|a| a.len()).sum::<usize>();
+        }
+        assert_eq!(row_count, 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_file_cache_skips_explicit_footer() -> VortexResult<()> {
+        let session = test_session();
+        let right_key = EncryptionKey::from([9; 32]);
+        let wrong_dec = FileDecryption::new(Arc::new(EncryptionKey::from([10; 32])));
+        let enc = FileEncryption::new(KeyConfig::new(right_key, b"k".as_slice()));
+        let (bytes, footer) = write_i32_file(&session, 0..8, Some(enc), false).await?;
+        let fs = MapFs::single("enc.vortex", bytes);
+
+        let _ds = MultiFileDataSource::new(session.clone())
+            .with_glob("enc.vortex", Some(Arc::clone(&fs)))
+            .with_open_options({
+                let wrong_dec = wrong_dec.clone();
+                move |opts| {
+                    opts.with_footer(footer.clone())
+                        .with_decryption(wrong_dec.clone())
+                }
+            })
+            .build()
+            .await?;
+
+        assert!(
+            MultiFileDataSource::new(session)
+                .with_glob("enc.vortex", Some(fs))
+                .with_open_options(move |opts| opts.with_decryption(wrong_dec.clone()))
+                .build()
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_file_cache_skips_external_dtype() -> VortexResult<()> {
+        let session = test_session();
+        let key = EncryptionKey::from([9; 32]);
+        let dec = FileDecryption::new(Arc::new(key.clone()));
+        let enc = FileEncryption::new(KeyConfig::new(key, b"k".as_slice()));
+        let (bytes, _) = write_i32_file(&session, 0..8, Some(enc), true).await?;
+        let fs = MapFs::single("typed.vortex", bytes);
+
+        for ptype in [PType::I32, PType::U32] {
+            let expected = DType::Primitive(ptype, Nullability::NonNullable);
+            let dec = dec.clone();
+            let dtype = expected.clone();
+            let ds = MultiFileDataSource::new(session.clone())
+                .with_glob("typed.vortex", Some(Arc::clone(&fs)))
+                .with_open_options(move |opts| {
+                    opts.with_dtype(dtype.clone()).with_decryption(dec.clone())
+                })
+                .build()
+                .await?;
+            assert_eq!(ds.dtype(), &expected);
+        }
+
+        assert!(
+            MultiFileDataSource::new(session)
+                .with_glob("typed.vortex", Some(fs))
+                .with_open_options(move |opts| opts.with_decryption(dec.clone()))
+                .build()
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

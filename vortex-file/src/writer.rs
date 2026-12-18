@@ -11,6 +11,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::Fuse;
+use futures::future::FusedFuture;
 use futures::future::LocalBoxFuture;
 use futures::future::ready;
 use futures::pin_mut;
@@ -51,9 +52,13 @@ use vortex_session::registry::ReadContext;
 use crate::ALLOWED_ENCODINGS;
 use crate::Footer;
 use crate::MAGIC_BYTES;
+use crate::MAX_POSTSCRIPT_SIZE;
 use crate::WriteStrategyBuilder;
 use crate::counting::CountingVortexWrite;
+use crate::encryption::EncryptingStrategy;
+use crate::encryption::FileEncryption;
 use crate::footer::FileStatistics;
+use crate::footer::validate_encrypted_postscript;
 use crate::segments::writer::BufferedSegmentSink;
 
 /// Configure a new writer, which can eventually be used to write an [`ArrayStream`] into a sink
@@ -67,19 +72,13 @@ pub struct VortexWriteOptions {
     exclude_dtype: bool,
     max_variable_length_statistics_size: usize,
     file_statistics: Vec<Stat>,
+    encryption: Option<FileEncryption>,
 }
 
 pub trait WriteOptionsSessionExt: SessionExt {
     /// Create [`VortexWriteOptions`] for writing to a Vortex file.
     fn write_options(&self) -> VortexWriteOptions {
-        let session = self.session();
-        VortexWriteOptions {
-            strategy: WriteStrategyBuilder::default().build(),
-            session,
-            exclude_dtype: false,
-            file_statistics: PRUNING_STATS.to_vec(),
-            max_variable_length_statistics_size: 64,
-        }
+        VortexWriteOptions::new(self.session())
     }
 }
 impl<S: SessionExt> WriteOptionsSessionExt for S {}
@@ -93,7 +92,42 @@ impl VortexWriteOptions {
             exclude_dtype: false,
             file_statistics: PRUNING_STATS.to_vec(),
             max_variable_length_statistics_size: 64,
+            encryption: None,
         }
+    }
+
+    /// Encrypt the data and footer of this file with one AES-GCM key.
+    ///
+    /// The writer bounds random-nonce encryptions within this file. Prefer a fresh key per
+    /// file. If reusing keys, callers must rotate each key before exceeding 2^32 invocations
+    /// across all files, writers and retries combined.
+    pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
+        self.encryption = Some(encryption);
+        self
+    }
+
+    /// Check the encryption configuration before opening an output stream.
+    /// Without the stream schema, reserve space for statistics if enabled.
+    pub fn validate_encryption(&self) -> VortexResult<()> {
+        self.validate_write_options(None)
+    }
+
+    fn validate_write_options(&self, dtype: Option<&DType>) -> VortexResult<()> {
+        if let Some(encryption) = &self.encryption {
+            encryption.validate()?;
+            // Only unusually large key metadata can crowd out the bounded set of
+            // postscript entries. Avoid serializing a second time on the common path.
+            if encryption.footer_key().key_metadata().len() > usize::from(MAX_POSTSCRIPT_SIZE) / 2 {
+                let has_statistics = !self.file_statistics.is_empty()
+                    && !matches!(dtype, Some(DType::Struct(fields, _)) if fields.nfields() == 0);
+                validate_encrypted_postscript(
+                    &encryption.spec_for_sizing(),
+                    !self.exclude_dtype,
+                    has_statistics,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Replace the default layout strategy with the provided one.
@@ -144,6 +178,17 @@ impl VortexWriteOptions {
         mut write: W,
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
+        self.validate_write_options(Some(stream.dtype()))?;
+        let cipher = self
+            .encryption
+            .as_ref()
+            .map(FileEncryption::file_cipher)
+            .transpose()?;
+        let strategy: Arc<dyn LayoutStrategy> = match &cipher {
+            Some(cipher) => Arc::new(EncryptingStrategy::new(self.strategy, cipher.clone())),
+            None => self.strategy,
+        };
+
         // NOTE(os): Setup an array context that already has all known encodings pre-populated.
         // This is preferred for now over having an empty context here, because only the
         // serialised array order is deterministic. The serialisation of arrays are done
@@ -185,8 +230,7 @@ impl VortexWriteOptions {
         let session = self.session.clone();
         let layout_fut = self.session.handle().spawn_nested(move |h| async move {
             let session = session.with_handle(h);
-            let layout = self
-                .strategy
+            let layout = strategy
                 .write_stream(
                     ctx2,
                     Arc::<BufferedSegmentSink>::clone(&segments),
@@ -195,7 +239,7 @@ impl VortexWriteOptions {
                     &session,
                 )
                 .await?;
-            Ok::<_, VortexError>((layout, segments.segment_specs()))
+            Ok::<_, VortexError>((layout, segments.segment_specs()?))
         });
 
         // Flush buffers as they arrive
@@ -205,7 +249,9 @@ impl VortexWriteOptions {
             if buffer.is_empty() {
                 continue;
             }
-            position += buffer.len() as u64;
+            position = position
+                .checked_add(buffer.len() as u64)
+                .ok_or_else(|| vortex_err!("Vortex file size overflow"))?;
             write.write_all(buffer).await?;
         }
 
@@ -226,20 +272,26 @@ impl VortexWriteOptions {
             ReadContext::new(ctx.to_ids()),
         );
 
-        // Emit the footer buffers and EOF.
-        let footer_buffers = footer
+        if let Some(cipher) = &cipher {
+            footer = footer.with_encryption_spec(cipher.spec().clone())?;
+        }
+
+        let mut serializer = footer
             .clone()
             .into_serializer()
             .with_offset(position)
-            .with_exclude_dtype(self.exclude_dtype)
-            .serialize()?;
-
-        // Update the approx footer size in the footer object, so it can be used for caching and
-        // memory management in the future.
-        footer = footer.with_approx_byte_size(footer_buffers.iter().map(|b| b.len()).sum());
+            .with_exclude_dtype(self.exclude_dtype);
+        if let Some(cipher) = cipher {
+            serializer = serializer.with_cipher(cipher);
+        }
+        let footer_buffers = serializer.serialize()?;
+        let approx_byte_size = footer_buffers.iter().map(ByteBuffer::len).sum::<usize>();
+        footer = footer.with_approx_byte_size(approx_byte_size);
 
         for buffer in footer_buffers {
-            position += buffer.len() as u64;
+            position = position
+                .checked_add(buffer.len() as u64)
+                .ok_or_else(|| vortex_err!("Vortex file size overflow"))?;
             write.write_all(buffer).await?;
         }
 
@@ -286,8 +338,18 @@ pub struct Writer<'w> {
 }
 
 impl Writer<'_> {
+    fn check_active(&self) -> VortexResult<()> {
+        // A failed push may already have consumed the error from the fused future.
+        // Awaiting it again would block forever, including in a caller's cleanup path.
+        if self.future.is_terminated() {
+            vortex_bail!("Vortex writer has already failed");
+        }
+        Ok(())
+    }
+
     /// Push a new chunk into the writer.
     pub async fn push(&mut self, chunk: ArrayRef) -> VortexResult<()> {
+        self.check_active()?;
         let arrays = self.arrays.clone().vortex_expect("missing arrays sender");
         let send_fut = async move { arrays.send(Ok(chunk)).await }.fuse();
         pin_mut!(send_fut);
@@ -320,6 +382,7 @@ impl Writer<'_> {
     /// A task is spawned to consume the stream and push it into the writer, with the current
     /// thread being used to write buffers to the output.
     pub async fn push_stream(&mut self, mut stream: SendableArrayStream) -> VortexResult<()> {
+        self.check_active()?;
         let arrays = self.arrays.clone().vortex_expect("missing arrays sender");
         let stream_fut = async move {
             while let Some(chunk) = stream.next().await {
@@ -367,6 +430,7 @@ impl Writer<'_> {
     /// Finish writing the Vortex file, flushing any remaining buffers and returning the
     /// new file's footer.
     pub async fn finish(mut self) -> VortexResult<WriteSummary> {
+        self.check_active()?;
         // Drop the input channel to signal EOF.
         drop(self.arrays.take());
 
@@ -479,5 +543,190 @@ impl WriteSummary {
     /// The total number of rows in the written Vortex file.
     pub fn row_count(&self) -> u64 {
         self.footer.row_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::FutureExt;
+    use rstest::rstest;
+    use vortex_array::IntoArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::stream::ArrayStreamExt;
+    use vortex_buffer::ByteBuffer;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_io::session::RuntimeSession;
+    use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex_layout::session::LayoutSession;
+    use vortex_session::VortexSession;
+
+    use super::WriteOptionsSessionExt;
+    use crate::MAX_POSTSCRIPT_SIZE;
+    use crate::OpenOptionsSessionExt;
+    use crate::encryption::ENCRYPTED_LAYOUT_ID;
+    use crate::encryption::EncryptionAlgorithm;
+    use crate::encryption::EncryptionKey;
+    use crate::encryption::FileDecryption;
+    use crate::encryption::FileEncryption;
+    use crate::encryption::KeyConfig;
+    use crate::encryption::NONCE_TAG_LEN;
+    use crate::encryption::SegmentRole;
+    use crate::footer::SegmentSpec;
+
+    fn session() -> VortexSession {
+        let session = vortex_array::array_session()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>();
+        crate::register_default_encodings(&session);
+        session
+    }
+
+    fn encryption() -> FileEncryption {
+        FileEncryption::new(KeyConfig::new(
+            EncryptionKey::from([7; 32]),
+            b"key".as_slice(),
+        ))
+    }
+
+    fn stored(file: &[u8], spec: &SegmentSpec) -> VortexResult<ByteBuffer> {
+        let offset = usize::try_from(spec.offset)?;
+        assert_eq!(offset % *spec.alignment, 0);
+        Ok(ByteBuffer::copy_from(
+            &file[offset..offset + spec.length as usize],
+        ))
+    }
+
+    #[tokio::test]
+    async fn push_and_push_stream_bind_each_sealed_segment_to_its_id() -> VortexResult<()> {
+        let session = session();
+        let encryption = encryption();
+        let first = buffer![10u8, 11, 12].into_array();
+        let second = buffer![20u8, 21, 22].into_array();
+        let mut file = ByteBufferMut::empty();
+        let mut writer = session
+            .write_options()
+            .with_encryption(encryption.clone())
+            .with_strategy(Arc::new(ChunkedLayoutStrategy::new(
+                FlatLayoutStrategy::default(),
+            )))
+            .writer(&mut file, first.dtype().clone());
+        writer.push(first).await?;
+        writer.push_stream(second.to_array_stream().boxed()).await?;
+        let summary = writer.finish().await?;
+        assert_eq!(summary.row_count(), 6);
+        assert_eq!(summary.size(), file.len() as u64);
+
+        let footer = summary.footer();
+        assert_eq!(footer.layout().encoding_id().as_ref(), ENCRYPTED_LAYOUT_ID);
+        assert_eq!(footer.segment_map().len(), 2);
+        let cipher = encryption.cipher_for_spec(&footer.encryption_specs()[0])?;
+        for (idx, segment) in footer.segment_map().iter().enumerate() {
+            let bytes = stored(&file, segment)?;
+            let id = u32::try_from(idx)?;
+            assert!(
+                cipher
+                    .decrypt(SegmentRole::Data(1 - id), bytes.clone(), segment.alignment)
+                    .is_err()
+            );
+            let clear = cipher.decrypt(SegmentRole::Data(id), bytes, segment.alignment)?;
+            assert_eq!(segment.length as usize, clear.len() + NONCE_TAG_LEN);
+            let expected = if idx == 0 { [10, 11, 12] } else { [20, 21, 22] };
+            assert_eq!(&clear[..3], &expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_push_does_not_hang_on_finish() {
+        let session = session();
+        let array = buffer![1u8].into_array();
+        let mut file = ByteBufferMut::empty();
+        let mut writer = session
+            .write_options()
+            .with_encryption(encryption().with_algorithm(EncryptionAlgorithm::None))
+            .writer(&mut file, array.dtype().clone());
+        // The first chunk can enter the bounded channel before the writer is polled.
+        if writer.push(array.clone()).await.is_ok() {
+            assert!(writer.push(array.clone()).await.is_err());
+        }
+        assert!(matches!(writer.push(array).now_or_never(), Some(Err(_))));
+        assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+        assert!(file.is_empty());
+    }
+
+    #[rstest]
+    #[case::oversized_metadata(FileEncryption::new(KeyConfig::new(
+        EncryptionKey::from([7; 32]),
+        vec![0u8; 65536],
+    )))]
+    #[case::insufficient_postscript_space(FileEncryption::new(KeyConfig::new(
+        EncryptionKey::from([7; 32]),
+        vec![0u8; usize::from(MAX_POSTSCRIPT_SIZE) - 1],
+    )))]
+    #[case::none_algorithm(encryption().with_algorithm(EncryptionAlgorithm::None))]
+    #[tokio::test]
+    async fn invalid_encryption_configuration_fails_before_writing(#[case] enc: FileEncryption) {
+        let session = session();
+        let array = buffer![1u8].into_array();
+        let options = session.write_options().with_encryption(enc);
+        assert!(options.validate_encryption().is_err());
+        let mut file = ByteBufferMut::empty();
+        assert!(
+            options
+                .write(&mut file, array.to_array_stream())
+                .await
+                .is_err()
+        );
+        assert!(file.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_key_metadata_fits_within_postscript_budget() -> VortexResult<()> {
+        let session = session();
+        let key = KeyConfig::new(EncryptionKey::from([7; 32]), vec![0u8; 64 * 1024 - 1024]);
+        let encryption = FileEncryption::new(key).with_aad_prefix(b"test".as_slice());
+        let array = buffer![1u8].into_array();
+        let mut file = ByteBufferMut::empty();
+        let options = session.write_options().with_encryption(encryption);
+        options.validate_encryption()?;
+        options.write(&mut file, array.to_array_stream()).await?;
+        assert!(!file.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encrypted_write_with_excluded_dtype_roundtrips() -> VortexResult<()> {
+        let session = session();
+        let array = buffer![10i32, 20, 30].into_array();
+        let dtype = array.dtype().clone();
+        let mut file = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_encryption(encryption())
+            .exclude_dtype()
+            .write(&mut file, array.to_array_stream())
+            .await?;
+        let bytes = file.freeze();
+        let decryption = FileDecryption::new(Arc::new(EncryptionKey::from([7; 32])));
+        assert!(
+            session
+                .open_options()
+                .with_decryption(decryption.clone())
+                .open_buffer(bytes.clone())
+                .is_err()
+        );
+        let opened = session
+            .open_options()
+            .with_dtype(dtype)
+            .with_decryption(decryption)
+            .open_buffer(bytes)?;
+        let actual = opened.scan()?.into_array_stream()?.read_all().await?;
+        assert_arrays_eq!(actual, array);
+        Ok(())
     }
 }

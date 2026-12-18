@@ -18,6 +18,7 @@ use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
 
+use crate::segments::RangeReadCapability;
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
@@ -136,7 +137,16 @@ impl SegmentCacheSourceAdapter {
 }
 
 impl SegmentSource for SegmentCacheSourceAdapter {
+    fn range_read_capability(&self, id: SegmentId) -> RangeReadCapability {
+        self.source.range_read_capability(id)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
+        // The cache normally sits below decryption. If wrapped around a restricted source,
+        // never let a cache hit bypass authentication or store decrypted bytes here.
+        if self.range_read_capability(id) != RangeReadCapability::Plain {
+            return self.source.request(id);
+        }
         let cache = Arc::clone(&self.cache);
         let delegate = self.source.request(id);
 
@@ -158,6 +168,9 @@ impl SegmentSource for SegmentCacheSourceAdapter {
     }
 
     fn request_range(&self, id: SegmentId, range: std::ops::Range<usize>) -> SegmentFuture {
+        if self.range_read_capability(id) != RangeReadCapability::Plain {
+            return self.source.request_range(id, range);
+        }
         let cache = Arc::clone(&self.cache);
         let delegate = self.source.request_range(id, range.clone());
 
@@ -187,7 +200,38 @@ mod tests {
     use vortex_error::vortex_err;
 
     use super::*;
+    use crate::segments::SharedSegmentSource;
     use crate::segments::TestSegments;
+
+    struct RestrictedSource;
+
+    impl SegmentSource for RestrictedSource {
+        fn range_read_capability(&self, _id: SegmentId) -> RangeReadCapability {
+            RangeReadCapability::FullOnly
+        }
+
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            futures::future::ready(Err(vortex_err!("authentication failed"))).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_cannot_mask_restricted_source_failures() -> VortexResult<()> {
+        let id = SegmentId::from(0);
+        let cache = Arc::new(MokaSegmentCache::new(1024));
+        cache.put(id, ByteBuffer::from(vec![1, 2, 3])).await?;
+        let source = SegmentCacheSourceAdapter::new(
+            cache,
+            Arc::new(SharedSegmentSource::new(RestrictedSource)),
+        );
+        assert_eq!(
+            source.range_read_capability(id),
+            RangeReadCapability::FullOnly
+        );
+        assert!(source.request(id).await.is_err());
+        assert!(source.request_range(id, 1..2).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cached_range_request_is_unaligned_zero_copy() -> VortexResult<()> {

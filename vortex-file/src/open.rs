@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::executor::block_on;
+use futures::pin_mut;
 use parking_lot::RwLock;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
@@ -13,6 +15,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_io::VortexReadAt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::segments::InstrumentedSegmentCache;
@@ -32,10 +35,13 @@ use crate::DeserializeStep;
 use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
+use crate::encryption::CipherResolver;
+use crate::encryption::FileDecryption;
 use crate::footer::Footer;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
+use crate::segments::PlaintextSegmentCache;
 use crate::segments::RequestMetrics;
 
 const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
@@ -56,6 +62,7 @@ pub struct VortexOpenOptions {
     dtype: Option<DType>,
     /// An optional, externally provided, file layout.
     footer: Option<Footer>,
+    decryption: Option<FileDecryption>,
     /// The segments read during the initial read.
     initial_read_segments: RwLock<HashMap<SegmentId, ByteBuffer>>,
     /// A metrics registry for the file.
@@ -79,6 +86,7 @@ pub trait OpenOptionsSessionExt:
             file_size: None,
             dtype: None,
             footer: None,
+            decryption: None,
             initial_read_segments: Default::default(),
             metrics_registry: None,
             labels: Vec::default(),
@@ -92,6 +100,27 @@ impl<S: ArraySessionExt + LayoutSessionExt + RuntimeSessionExt + MemorySessionEx
 }
 
 impl VortexOpenOptions {
+    /// Decrypt encrypted files with `decryption`.
+    ///
+    /// Opening a file with an encrypted footer fails without it. Segments are decrypted as they
+    /// are read, after the segment cache, so that the cache only holds ciphertext unless
+    /// [`FileDecryption::with_plaintext_cache`] is configured. Files that are not encrypted are
+    /// rejected, unless allowed by [`FileDecryption::with_plaintext_files_allowed`].
+    pub fn with_decryption(mut self, decryption: FileDecryption) -> Self {
+        self.decryption = Some(decryption);
+        self
+    }
+
+    pub(crate) fn decryption(&self) -> Option<&FileDecryption> {
+        self.decryption.as_ref()
+    }
+
+    /// Whether the caller explicitly supplied a footer or an external `DType` (`with_footer` sets
+    /// `self.dtype` too).
+    pub(crate) fn has_external_schema_or_footer(&self) -> bool {
+        self.dtype.is_some()
+    }
+
     /// Configure the initial read size for the Vortex file.
     pub fn with_initial_read_size(mut self, initial_read_size: usize) -> Self {
         self.initial_read_size = initial_read_size;
@@ -113,7 +142,10 @@ impl VortexOpenOptions {
         self
     }
 
-    /// Configure a custom [`SegmentCache`].
+    /// Configure a custom [`SegmentCache`], scoped to one immutable file.
+    ///
+    /// For encrypted files, the cache holds ciphertext by default, or plaintext when
+    /// [`FileDecryption::with_plaintext_cache`] is configured.
     pub fn with_segment_cache(mut self, segment_cache: Arc<dyn SegmentCache>) -> Self {
         self.segment_cache = Some(segment_cache);
         self
@@ -193,7 +225,26 @@ impl VortexOpenOptions {
     ///
     /// This uses a `BufferSegmentSource` that resolves segments synchronously
     /// by slicing the buffer directly, bypassing the async I/O pipeline.
+    ///
+    /// Segment cache and metrics registry settings are ignored for this path. The keys of an
+    /// encrypted footer are retrieved by blocking the calling thread, so with a
+    /// [`KeyRetriever`](crate::encryption::KeyRetriever) that needs the async runtime, use
+    /// [`open_buffer_async`](Self::open_buffer_async) or [`open_read`](Self::open_read) instead.
     pub fn open_buffer<B: Into<ByteBuffer>>(self, buffer: B) -> VortexResult<VortexFile> {
+        let future = self.open_buffer_async(buffer);
+        pin_mut!(future);
+        match future.as_mut().now_or_never() {
+            Some(result) => result,
+            None => block_on(future),
+        }
+    }
+
+    /// Open an in-memory file, allowing an asynchronous key retriever.
+    pub async fn open_buffer_async<B: Into<ByteBuffer>>(
+        self,
+        buffer: B,
+    ) -> VortexResult<VortexFile> {
+        let resolver = CipherResolver::new(self.decryption.clone());
         let buffer: ByteBuffer = buffer.into();
 
         if self.segment_cache.is_some() {
@@ -204,51 +255,83 @@ impl VortexOpenOptions {
         }
 
         let cache_layout_reader = self.cache_layout_reader;
-        let mut opts = self.with_initial_read_size(0);
+        let mut opts = self
+            .with_initial_read_size(0)
+            .with_file_size(buffer.len() as u64);
 
         let footer = match opts.footer.take() {
-            Some(footer) => footer,
-            None => block_on(opts.read_footer(&buffer))?,
+            Some(footer) => {
+                footer.validate_file_size(buffer.len() as u64)?;
+                footer
+            }
+            None => opts.read_footer(&buffer, &resolver).await?,
         };
 
         let segment_source = Arc::new(BufferSegmentSource::new(
             buffer,
             Arc::clone(footer.segment_map()),
         ));
-        let file = VortexFile::new(footer, segment_source, opts.session);
-        Ok(if cache_layout_reader {
-            file.with_caching()
-        } else {
-            file
-        })
+        VortexFile::from_open(
+            footer,
+            segment_source,
+            opts.session,
+            resolver,
+            None,
+            cache_layout_reader,
+        )
+        .await
     }
 
     /// An API for opening a [`VortexFile`] using any [`VortexReadAt`] implementation.
     pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
-        let segment_cache = self
-            .segment_cache
-            .clone()
-            .unwrap_or_else(|| Arc::new(NoOpSegmentCache));
-
         let metrics_registry = self
             .metrics_registry
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultMetricsRegistry::default()));
 
+        let resolver = CipherResolver::new(self.decryption.clone());
         let footer = if let Some(footer) = self.footer {
+            if let Some(file_size) = self.file_size {
+                footer.validate_file_size(file_size)?;
+            }
             footer
         } else {
-            self.read_footer(&reader).await?
+            self.read_footer(&reader, &resolver).await?
         };
 
-        let segment_cache = Arc::new(InstrumentedSegmentCache::new(
-            InitialReadSegmentCache {
-                initial: self.initial_read_segments,
-                fallback: segment_cache,
-            },
-            metrics_registry.as_ref(),
-            self.labels.clone(),
-        ));
+        let cache_plaintext = !footer.encryption_specs().is_empty()
+            && self
+                .decryption
+                .as_ref()
+                .is_some_and(|decryption| decryption.cache_plaintext);
+
+        let (segment_cache, plaintext_cache): (
+            Arc<dyn SegmentCache>,
+            Option<Arc<dyn SegmentCache>>,
+        ) = match (cache_plaintext, self.segment_cache) {
+            (true, Some(cache)) => (
+                Arc::new(InitialReadSegmentCache {
+                    initial: self.initial_read_segments,
+                    fallback: Arc::new(NoOpSegmentCache),
+                }),
+                Some(Arc::new(InstrumentedSegmentCache::new(
+                    PlaintextSegmentCache::new(cache),
+                    metrics_registry.as_ref(),
+                    self.labels.clone(),
+                ))),
+            ),
+            (_, fallback) => (
+                Arc::new(InstrumentedSegmentCache::new(
+                    InitialReadSegmentCache {
+                        initial: self.initial_read_segments,
+                        fallback: fallback.unwrap_or_else(|| Arc::new(NoOpSegmentCache)),
+                    },
+                    metrics_registry.as_ref(),
+                    self.labels.clone(),
+                )),
+                None,
+            ),
+        };
 
         let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels);
 
@@ -266,15 +349,22 @@ impl VortexOpenOptions {
             segment_source,
         ));
 
-        let file = VortexFile::new(footer, segment_source, self.session.clone());
-        Ok(if self.cache_layout_reader {
-            file.with_caching()
-        } else {
-            file
-        })
+        VortexFile::from_open(
+            footer,
+            segment_source,
+            self.session,
+            resolver,
+            plaintext_cache,
+            self.cache_layout_reader,
+        )
+        .await
     }
 
-    async fn read_footer(&self, read: &dyn VortexReadAt) -> VortexResult<Footer> {
+    async fn read_footer(
+        &self,
+        read: &dyn VortexReadAt,
+        resolver: &Arc<CipherResolver>,
+    ) -> VortexResult<Footer> {
         // Fetch the file size and perform the initial read.
         let file_size = match self.file_size {
             None => read.size().await?,
@@ -295,7 +385,12 @@ impl VortexOpenOptions {
             .try_into_host()?
             .await?;
 
+        if initial_read.len() != initial_read_size {
+            vortex_bail!("Short initial read while opening file");
+        }
         let mut deserializer = Footer::deserializer(initial_read, self.session.clone())
+            .with_data_file()
+            .with_resolver(Arc::clone(resolver))
             .with_size(file_size)
             .with_some_dtype(self.dtype.clone());
 
@@ -307,8 +402,12 @@ impl VortexOpenOptions {
                         .await?
                         .try_into_host()?
                         .await?;
+                    if more_data.len() != len {
+                        vortex_bail!("Short read while extending file footer");
+                    }
                     deserializer.prefix_data(more_data);
                 }
+                DeserializeStep::NeedKeys => deserializer.resolve_keys().await,
                 DeserializeStep::NeedFileSize => unreachable!("We passed file_size above"),
                 DeserializeStep::Done(footer) => break Ok::<_, VortexError>(footer),
             }
@@ -331,20 +430,18 @@ impl VortexOpenOptions {
         initial_read: &ByteBuffer,
         footer: &Footer,
     ) {
-        let first_idx = footer
-            .segment_map()
-            .partition_point(|segment| segment.offset < initial_offset);
+        let segments = footer.segment_map();
+        let first_idx = segments.partition_point(|segment| segment.offset < initial_offset);
 
         let mut initial_read_segments = self.initial_read_segments.write();
 
-        for idx in first_idx..footer.segment_map().len() {
-            let segment = &footer.segment_map()[idx];
+        for (idx, segment) in segments.iter().enumerate().skip(first_idx) {
             let segment_id =
                 SegmentId::from(u32::try_from(idx).vortex_expect("Invalid segment ID"));
             let offset =
                 usize::try_from(segment.offset - initial_offset).vortex_expect("Invalid offset");
             let buffer = initial_read
-                .slice(offset..offset + (segment.length as usize))
+                .slice_unaligned(offset..offset + (segment.length as usize))
                 .aligned(segment.alignment);
             initial_read_segments.insert(segment_id, buffer);
         }
@@ -393,6 +490,9 @@ mod tests {
 
     use super::*;
     use crate::WriteOptionsSessionExt;
+    use crate::encryption::EncryptionKey;
+    use crate::encryption::FileEncryption;
+    use crate::encryption::KeyConfig;
 
     #[derive(Clone)]
     // Define CountingRead struct
@@ -438,6 +538,68 @@ mod tests {
             self.allocations.fetch_add(1, Ordering::Relaxed);
             DefaultHostAllocator.allocate(len, alignment)
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_decryption_options_stop_after_the_initial_read() -> VortexResult<()> {
+        let session = vortex_array::array_session()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>();
+        crate::register_default_encodings(&session);
+        let array = Buffer::from(vec![1i32, 2, 3]).into_array();
+        let prefix = b"path".as_slice();
+        for bound in [false, true] {
+            // The key metadata occurs in both the postscript and the protected footer.
+            let key = EncryptionKey::from([42; 32]);
+            let mut encryption = FileEncryption::new(KeyConfig::new(key, vec![0u8; 40 * 1024]));
+            if bound {
+                encryption = encryption.with_aad_prefix(prefix);
+            }
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .with_encryption(encryption)
+                .write(&mut bytes, array.to_array_stream())
+                .await?;
+            let read = CountingRead {
+                inner: bytes.freeze(),
+                total_read: Arc::default(),
+                first_read_len: Arc::default(),
+            };
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&lookups);
+            let keys = FileDecryption::new(Arc::new(move |_: &[u8]| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(EncryptionKey::from([42; 32]))
+            }));
+            let with_prefix = keys.clone().with_aad_prefix(prefix);
+            let (valid, invalid) = if bound {
+                (with_prefix, keys)
+            } else {
+                (keys, with_prefix)
+            };
+
+            for opts in [
+                session.open_options(),
+                session.open_options().with_decryption(invalid),
+            ] {
+                assert!(opts.open_read(read.clone()).await.is_err());
+                assert_eq!(
+                    read.total_read.swap(0, Ordering::Relaxed),
+                    INITIAL_READ_SIZE
+                );
+                assert_eq!(lookups.load(Ordering::Relaxed), 0);
+            }
+            let file = session
+                .open_options()
+                .with_decryption(valid)
+                .open_read(read.clone())
+                .await?;
+            assert_eq!(file.row_count(), 3);
+            assert!(read.total_read.load(Ordering::Relaxed) > INITIAL_READ_SIZE);
+            assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -492,6 +654,42 @@ mod tests {
         );
         let read = total_read.load(Ordering::Relaxed);
         assert!(read < 1024 * 1024, "Read {} bytes, expected < 1MB", read);
+    }
+
+    #[tokio::test]
+    async fn initial_cache_respects_segment_alignment() -> VortexResult<()> {
+        let session = vortex_array::array_session()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>();
+        crate::register_default_encodings(&session);
+
+        let mut bytes = ByteBufferMut::empty();
+        let array = Buffer::from(vec![1i32, 2, 3]).into_array();
+        let summary = session
+            .write_options()
+            .write(&mut bytes, array.to_array_stream())
+            .await?;
+        let footer = summary.footer();
+
+        // The reader may return a 64-byte-aligned allocation starting at file offset 1.
+        // An aligned data segment then begins at an unaligned offset within the read.
+        let tail = ByteBuffer::copy_from_aligned(&bytes.as_slice()[1..], Alignment::new(64));
+        let options = session.open_options();
+        options.populate_initial_segments(1, &tail, footer);
+
+        let segments = footer.segment_map();
+        assert!(!segments.is_empty());
+        let cached = options.initial_read_segments.read();
+        for (idx, spec) in segments.iter().enumerate() {
+            let actual = &cached[&SegmentId::try_from(idx)?];
+            let start = usize::try_from(spec.offset)?;
+            assert_eq!(
+                actual.as_slice(),
+                &bytes.as_slice()[start..start + spec.length as usize]
+            );
+            assert_eq!(actual.alignment(), spec.alignment);
+        }
+        Ok(())
     }
 
     #[tokio::test]

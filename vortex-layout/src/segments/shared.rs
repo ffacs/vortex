@@ -14,6 +14,7 @@ use vortex_error::VortexExpect;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 
+use crate::segments::RangeReadCapability;
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
@@ -38,6 +39,10 @@ impl<S: SegmentSource> SharedSegmentSource<S> {
 }
 
 impl<S: SegmentSource> SegmentSource for SharedSegmentSource<S> {
+    fn range_read_capability(&self, id: SegmentId) -> RangeReadCapability {
+        self.inner.range_read_capability(id)
+    }
+
     fn request_range(&self, id: SegmentId, range: std::ops::Range<usize>) -> SegmentFuture {
         self.inner.request_range(id, range)
     }

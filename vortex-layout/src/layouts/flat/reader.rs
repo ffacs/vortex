@@ -25,6 +25,7 @@ use crate::layouts::flat::FlatLayout;
 use crate::reader::LayoutReader;
 use crate::reader::RowSplits;
 use crate::reader::SplitRange;
+use crate::segments::RangeReadCapability;
 use crate::segments::SegmentSource;
 use crate::session::RangeReadEnabled;
 
@@ -105,6 +106,15 @@ impl FlatReader {
         let Some(array_tree) = self.layout.array_tree() else {
             return Ok(None);
         };
+        // A source that authenticates entire segments should decode once, even when a plan
+        // would request data and validity in separate ranges.
+        if self
+            .segment_source
+            .range_read_capability(self.layout.segment_id())
+            == RangeReadCapability::FullOnly
+        {
+            return Ok(None);
+        }
         let row_count =
             usize::try_from(self.layout.row_count()).vortex_expect("row count must fit in usize");
         let Some(plan) = super::range_read::try_plan_range_read(
